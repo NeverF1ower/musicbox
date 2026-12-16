@@ -12,7 +12,8 @@ fi
 #  musicbox v0.2.1 [Sing-box + Realm 统一管理]（原 songbox）
 #
 #  架构:
-#    • Sing-box 内核: 承载除 Snell 外的全部协议（TCP/TLS/QUIC 统一管理）
+#    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
+#    • Tsubasa 独立服务: Yamabiko 网关 / 本地单 UDP 转发（菜单 18）
 #    • Snell 独立进程: 闭源协议，保留独立二进制 + 可选 ShadowTLS 前置
 #
 #  支持协议:
@@ -64,7 +65,7 @@ fi
 readonly VERSION="0.2.1"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
-readonly CUSTOM_BUILD="backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall"
+readonly CUSTOM_BUILD="backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
 
 #───────────────────────────────────────────────────────────────────────────────
 # 脚本更新地址（保留 VLESS_* 环境变量，兼容已安装的旧版本）
@@ -914,6 +915,7 @@ get_snell_protocols()   { filter_installed "$SNELL_PROTOCOLS"; }
 # 端口是否被脚本内其他协议占用（返回协议名）
 is_internal_port_occupied() {
     local check="$1" exclude_proto="${2:-}" core proto ports
+    _ts_reserved "$check" && { echo Tsubasa; return 0; }
     for core in singbox snell; do
         for proto in $(db_list_protocols "$core"); do
             [[ "$proto" == "$exclude_proto" ]] && continue
@@ -9528,6 +9530,9 @@ _ask_hop() {  # 设置 HOP_ENABLE / HOP_START / HOP_END
     read -rp "  起始端口 [${HOP_START}]: " hs; hs="${hs:-$HOP_START}"
     read -rp "  结束端口 [${HOP_END}]: " he; he="${he:-$HOP_END}"
     if _is_valid_port "$hs" && _is_valid_port "$he" && [[ "$hs" -lt "$he" ]]; then
+        if _ts_reserved "$hs" "$he"; then
+            _warn "范围包含 Tsubasa 监听端口，本次不启用跳跃"; return 0
+        fi
         HOP_ENABLE=1; HOP_START="$hs"; HOP_END="$he"
         allow_port "${hs}:${he}" udp >&2
         echo -e "  ${C}将启用: ${G}${hs}-${he}${NC}" >&2
@@ -11549,6 +11554,7 @@ _systemd_proxy_services() {
     local p f
     echo "$SB_SVC"
     [[ -f "$SYSTEMD_DIR/$REALM_SVC.service" ]] && echo "$REALM_SVC"
+    [[ -f "$SYSTEMD_DIR/$TS_SVC.service" ]] && _ts_owned && echo "$TS_SVC"
     for f in "$SYSTEMD_DIR"/vless-snell*.service; do
         [[ -f "$f" ]] || continue
         p=$(basename "$f" .service); echo "$p"
@@ -11574,7 +11580,7 @@ _systemd_slice_dropin() {  # service
 _systemd_cpu_attach() {  # service
     [[ "$DISTRO" == alpine ]] && return 0
     _systemd_cpu_quota_saved >/dev/null || return 0
-    case "$1" in "$SB_SVC"|"$REALM_SVC"|vless-snell*) _systemd_slice_dropin "$1" ;; esac
+    case "$1" in "$SB_SVC"|"$REALM_SVC"|"$TS_SVC"|vless-snell*) _systemd_slice_dropin "$1" ;; esac
 }
 
 _systemd_slice_cpu_max() {
@@ -11640,7 +11646,7 @@ manage_cpu_quota() {
     if [[ "$DISTRO" == alpine ]]; then manage_openrc_cpu_quota; return; fi
     _header
     show_systemd_cpu_quota
-    echo "  Sing-box / Realm / Snell 共享这一额度，修改时会短暂重启这些服务。" >&2
+    echo "  Sing-box / Realm / Snell / Tsubasa 共享这一额度，修改时会短暂重启这些服务。" >&2
     echo "  1 vCPU 的 NAT 机建议从 50% 试起，按商家的 CPU 规则调整。" >&2
     local percent
     read -rp "  CPU 限额百分比（0 关闭，回车返回）: " percent && [[ -n "$percent" ]] || return 0
@@ -12665,7 +12671,7 @@ realm_add_rule() {
         read -rp "  本地监听端口: " local_port
         _is_valid_port "$local_port" || { _err "端口必须是 1-65535"; continue; }
         _realm_port_in_config "$local_port" && { _err "Realm 已使用本地端口 $local_port"; continue; }
-        if _port_listening "$local_port"; then
+        if _ts_reserved "$local_port" || _port_listening "$local_port"; then
             _err "端口 $local_port 已被其它进程监听"; continue
         fi
         break
@@ -12717,7 +12723,7 @@ realm_modify_rule() {
         _is_valid_port "$local_port" || { _err "端口无效"; continue; }
         _realm_port_in_config "$local_port" "$pick" && {
             _err "其它 Realm 规则已使用该端口"; continue; }
-        if [[ "$local_port" != "$old_port" ]] && _port_listening "$local_port"; then
+        if [[ "$local_port" != "$old_port" ]] && { _ts_reserved "$local_port" || _port_listening "$local_port"; }; then
             _err "端口 $local_port 已被其它进程监听"; continue
         fi
         break
@@ -12907,7 +12913,7 @@ realm_import_rules() {
         _is_valid_port "$local_port" || { ((skipped++)); continue; }
         _realm_parse_remote "$remote_addr" || { ((skipped++)); continue; }
         _realm_port_in_config "$local_port" && { ((skipped++)); continue; }
-        _port_listening "$local_port" && { ((skipped++)); continue; }
+        { _ts_reserved "$local_port" || _port_listening "$local_port"; } && { ((skipped++)); continue; }
         _realm_append_rule "$local_port" "$REALM_PARSE_HOST" "$REALM_PARSE_PORT" "$remark" || {
             ((skipped++)); continue; }
         allow_port "$local_port" tcp
@@ -13081,12 +13087,520 @@ realm_menu() {
     done
 }
 
+#───────────────────────────────────────────────────────────────────────────────
+# Tsubasa 单实例。网关和单端口转发使用不同的上游程序，独立于 Sing-box 和备份库。
+#───────────────────────────────────────────────────────────────────────────────
+readonly TS_VER="1.0.0-rc.2.5"
+readonly TS_SVC="musicbox-tsubasa"
+readonly TS_HOME="${MUSICBOX_TEST_TS_HOME:-/opt/musicbox-tsubasa}"
+readonly TS_CONF="$TS_HOME/server.toml"
+readonly TS_MARK="# Managed by musicbox: tsubasa"
+
+_ts_unit() {
+    if [[ "$DISTRO" == alpine ]]; then
+        printf '%s/%s\n' "${MUSICBOX_TEST_INIT_DIR:-/etc/init.d}" "$TS_SVC"
+    else
+        printf '%s/%s.service\n' "$SYSTEMD_DIR" "$TS_SVC"
+    fi
+}
+
+_ts_arch() {
+    local arch
+    arch=$(_map_arch 'amd64:arm64:') || return 1
+    [[ "$arch" == amd64 || "$arch" == arm64 ]] || return 1
+    printf '%s\n' "$arch"
+}
+
+_ts_os() {
+    case "$(_mb_os_id):$DISTRO" in
+        debian:debian|ubuntu:ubuntu) check_cmd systemctl && [[ -d /run/systemd/system ]] ;;
+        alpine:alpine) check_cmd rc-service && check_cmd rc-update && [[ -x /sbin/openrc-run ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+_ts_port() {
+    [[ -r "$TS_CONF" ]] || return 1
+    sed -n 's/^listen = ":\([0-9][0-9]*\)"$/\1/p' "$TS_CONF"
+}
+
+_ts_reserved() {
+    local p
+    p=$(_ts_port) || return 1
+    _is_valid_port "$p" && (( 10#$1 <= p && p <= 10#${2:-$1} ))
+}
+
+_ts_valid_port() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && _is_valid_port "$1"
+}
+
+_ts_endpoint() {
+    local host="$1" port="$2"
+    _ts_valid_port "$port" || return 1
+    if [[ "$host" == \[*\] ]]; then host="${host:1:-1}"; fi
+    case "$host" in
+        *:*) _is_valid_ipv6 "$host" && ip -6 route show match "$host/128" >/dev/null 2>&1 || return 1 ;;
+        *[!0-9.]*) _is_valid_dns_name "$host" || return 1 ;;
+        *) _is_valid_ipv4 "$host" || return 1 ;;
+    esac
+    _fmt_hostport "$host" "$port"
+}
+
+_ts_port_free() {
+    local p="$1" conflict
+    _ts_valid_port "$p" || return 1
+    if _port_listening "$p" || { [[ -f "$REALM_CONF" ]] && _realm_port_in_config "$p"; }; then
+        _err "端口 $p 已被监听或已分配给 Realm"; return 1
+    fi
+    [[ -f "$DB_FILE" ]] || return 0
+    if is_internal_port_occupied "$p" >/dev/null; then
+        _err "端口 $p 已被现有协议占用"; return 1
+    fi
+    conflict=$(jq -r --argjson p "$p" '
+        any((.singbox.hy2[]?, .singbox.tuic[]?);
+            ((.hop_enable | tostring) == "1") and
+            ((.hop_start // 20000 | tonumber) <= $p) and
+            ((.hop_end // 50000 | tonumber) >= $p))' "$DB_FILE") || {
+        _err "无法核对现有端口跳跃配置"; return 1; }
+    [[ "$conflict" == false ]] || { _err "UDP $p 落在 HY2 / TUIC 跳跃范围内"; return 1; }
+}
+
+# 同时查看机器和容器余量。memory.current 含页缓存，显示的是保守估计。
+_ts_resources() {
+    local root="${SONGBOX_TUNING_PROC_ROOT:-/proc}" dir file limit used remaining available
+    VPS_CPU_THREADS=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+    _detect_tuning_resources
+    available=$(awk '/^MemAvailable:/{print int($2/1024)}' "$root/meminfo" 2>/dev/null)
+    [[ "$available" =~ ^[0-9]+$ ]] || available="$VPS_MEM_MB"
+    (( available > VPS_MEM_MB )) && available=$VPS_MEM_MB
+    if [[ -r "$root/self/cgroup" && -r "$root/self/mountinfo" ]]; then
+        while IFS= read -r dir; do
+            for file in memory.max memory.high memory.limit_in_bytes; do
+                [[ -r "$dir/$file" ]] || continue
+                read -r limit <"$dir/$file" || continue
+                [[ "$limit" =~ ^[0-9]{1,18}$ ]] || continue
+                used=$(cat "$dir/memory.current" 2>/dev/null || cat "$dir/memory.usage_in_bytes" 2>/dev/null)
+                [[ "$used" =~ ^[0-9]{1,18}$ ]] || continue
+                remaining=$(( (limit - used) / 1048576 ))
+                (( remaining < available )) && available=$remaining
+            done
+        done < <(_tuning_cgroup_dirs memory)
+    fi
+    (( available < 0 )) && available=0
+    _info "可用线程数 $VPS_CPU_THREADS（含配额取整），内存预算 $VPS_MEM_MB MiB，估算余量 $available MiB，Swap $VPS_SWAP_MB MiB"
+    if [[ "$VPS_MEM_KNOWN" != true ]] || (( available < 96 || VPS_MEM_MB < 192 )); then
+        _warn "内存偏紧或无法准确检测。启动密钥派生约需 64 MiB，另需运行时与网络缓冲，可能触发 OOM。"
+        return 1
+    fi
+    return 0
+}
+
+_ts_gateway_ready() {
+    local cap
+    [[ -c /dev/net/tun && -r /dev/net/tun && -w /dev/net/tun ]] || {
+        _err "网关需要可读写的 /dev/net/tun，请向商家确认 TUN 权限"; return 1; }
+    cap=$(awk '/^CapEff:/{print $2}' /proc/self/status)
+    [[ "$cap" =~ ^[[:xdigit:]]+$ ]] && (( (16#$cap & 4096) != 0 )) || {
+        _err "网关缺少 CAP_NET_ADMIN"; return 1; }
+    [[ -w /proc/sys/net/ipv4/ip_forward ]] || { _err "容器禁止修改 IPv4 转发"; return 1; }
+    ip -4 route show default | grep -E '^default .*dev ' >/dev/null || {
+        _err "需要 IPv4 默认路由和可用的 IPv4 出口"; return 1; }
+    if check_cmd iptables; then
+        iptables -w 3 -t nat -S >/dev/null 2>&1 && iptables -w 3 -S FORWARD >/dev/null 2>&1
+    else
+        check_cmd nft && nft list tables >/dev/null 2>&1
+    fi || { _err "无法访问 NAT / 转发规则，请确认 NET_ADMIN 和商家限制"; return 1; }
+}
+
+_ts_subnet() {
+    local prefix routes children net
+    ip link show dev mbts0 >/dev/null 2>&1 && { _err "mbts0 已存在"; return 1; }
+    for prefix in 10.233.53 172.29.253 192.168.236; do
+        net="$prefix.0/30"
+        routes=$(ip -4 route show table all match "$net") || return 1
+        children=$(ip -4 route show table all root "$net") || return 1
+        [[ -z "$children" ]] || continue
+        if ! grep -Ev '^(default |$)' <<<"$routes" >/dev/null; then
+            echo "$prefix"; return 0
+        fi
+    done
+    _err "找不到未占用的隧道网段，请检查已有 VPN / Docker 路由"
+    return 1
+}
+
+_ts_check() (
+    _info "系统 $(_mb_os_id) / $(uname -m)，Tsubasa $TS_VER"
+    _ts_arch >/dev/null || { _err "上游 Linux 仅有 x86_64 和 aarch64 构建，拒绝 32 位架构"; return 1; }
+    _ts_os || { _err "需要 Debian / Ubuntu 的 systemd 或 Alpine 的 OpenRC"; return 1; }
+    _ts_resources || :
+    _info "两种模式都需要公网 UDP 可达。NAT 机请核对商家面板的外部端口和 VPS 内部端口。"
+    if ! check_cmd ip; then
+        _warn "缺少 iproute2，安装时将补齐依赖后检查网关"; return 1
+    fi
+    _ts_gateway_ready || { _warn "仍可评估本机单端口 UDP 转发，该模式无法接入 Yamabiko"; return 1; }
+    _info "网关基本条件满足。商家端口映射、实际写入权限和公网连通性需另行验证。"
+)
+
+_ts_deps() {
+    local cmd missing=false
+    local -a pkgs=(curl ca-certificates openssl iproute2 tar gzip coreutils jq)
+    for cmd in curl openssl ip ss tar gzip install sha256sum jq; do
+        check_cmd "$cmd" || missing=true
+    done
+    [[ -s /etc/ssl/certs/ca-certificates.crt ]] || missing=true
+    if [[ "$1" == tun ]]; then
+        if ! check_cmd iptables && ! check_cmd nft; then pkgs+=(iptables); missing=true; fi
+        if ! check_cmd sysctl; then pkgs+=(procps); missing=true; fi
+    fi
+    [[ "$missing" == true ]] || return 0
+    if [[ "$DISTRO" == alpine ]]; then
+        pkgs+=(iproute2-ss)
+    else
+        apt-get update -qq || return 1
+    fi
+    _mb_pkg_install "${pkgs[@]}" || return 1
+    for cmd in curl openssl ip ss tar gzip install sha256sum jq; do check_cmd "$cmd" || return 1; done
+}
+
+# 固定发布包和官方 release asset 的 SHA-256，避免 latest 选不到 RC 或静默换包。
+_ts_download() {
+    local dir="$1" bin="$2" arch name digest ver
+    arch=$(_ts_arch) || return 1
+    case "$arch" in
+        amd64) digest="749f056087f2147c1b1fb47c4bf1df308fca36837a65a9f04e0d1a03262d4d76" ;;
+        arm64) digest="6612df6cc988084ac6f6c05e28784cf204cca46c66810a2d921be6a9e69d4d3e" ;;
+        *) return 1 ;;
+    esac
+    name="tsubasa-$TS_VER-linux-$arch"
+    _info "下载官方 $name，校验 SHA-256 并试运行"
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 12 --retry 2 --max-time 150 \
+        -o "$dir/archive.tgz" "https://github.com/AFK-in-RL/tsubasa/releases/download/v$TS_VER/$name.tar.gz" || return 1
+    _verify_sha256 "$dir/archive.tgz" "$digest" || { _err "Tsubasa 发布包校验失败"; return 1; }
+    tar -xOzf "$dir/archive.tgz" "$name/$bin" >"$dir/$bin" &&
+        chmod 755 "$dir/$bin" || return 1
+    ver=$("$dir/$bin" -version 2>/dev/null) || return 1
+    [[ "$ver" == "$bin $TS_VER (wire protocol 1; "*" linux/$arch)" ]] || {
+        _err "Tsubasa 版本或架构与官方发布包不一致"; return 1; }
+}
+
+# 密码只写入 0600 配置，不作为命令行参数、服务环境或日志内容。
+_ts_profiles() {
+    local dir="$1" mode="$2" port="$3" endpoint="$4" target="$5" fec="$6" key
+    key=$(openssl rand -hex 32) || return 1
+    [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
+    {
+        printf '%s\n' "$TS_MARK"
+        printf 'listen = ":%s"\npassword = "%s"\nfec = %s\nobfs = true\n' "$port" "$key" "$fec"
+        if [[ "$mode" == tun ]]; then
+            printf 'mode = "server"\ntun = "mbts0"\ntun-addr = "%s.1/30"\ngateway = true\nstreams = true\n' "$target"
+        else
+            printf 'upstream = "127.0.0.1:%s"\n' "$target"
+        fi
+    } >"$dir/server.toml" || return 1
+    if [[ "$mode" == tun ]]; then
+        cat >"$dir/yamabiko.toml" <<EOF
+password = "$key"
+exits = ["musicbox=$endpoint"]
+tun-addr = "$target.2/30"
+transport = "udp"
+paths = 1
+
+[fec]
+enabled = $fec
+
+[obfs]
+enabled = true
+
+[streams]
+tcp = true
+udp = false
+EOF
+    else
+        # 此版 tsubasa-client 不支持 -config。客户端在本机交互输入密钥即可。
+        printf '服务器地址 %s\n密钥 %s\n本地客户端示例（Bash，按需调整 15301）\n' "$endpoint" "$key" &&
+        printf '%s\n' 'read -rsp "请输入密钥 " TSUBASA_PASSWORD; echo' \
+            "TSUBASA_PASSWORD=\"\$TSUBASA_PASSWORD\" tsubasa-client -listen 127.0.0.1:15301 -server $endpoint -obfs -fec=$fec" \
+            'unset TSUBASA_PASSWORD'
+    fi >"$dir/client.txt"
+}
+
+_ts_write_service() {
+    local bin="$1"
+    if [[ "$DISTRO" == alpine ]]; then
+        cat <<EOF
+#!/sbin/openrc-run
+$TS_MARK
+name="Musicbox Tsubasa"
+command="$TS_HOME/$bin"
+command_args="-config $TS_CONF"
+command_background="yes"
+pidfile="/run/$TS_SVC.pid"
+error_log="$TS_HOME/service.log"
+unset TSUBASA_PASSWORD
+depend() {
+    need net localmount
+    after firewall
+}
+EOF
+    else
+        cat <<EOF
+$TS_MARK
+[Unit]
+Description=Musicbox Tsubasa
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+UMask=0077
+Environment=TSUBASA_PASSWORD=
+ExecStart=$TS_HOME/$bin -config $TS_CONF
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    fi
+}
+
+_ts_owned() {
+    local unit
+    unit=$(_ts_unit)
+    [[ -d "$TS_HOME" && ! -L "$TS_HOME" && -f "$TS_CONF" && ! -L "$TS_CONF" &&
+       -f "$unit" && ! -L "$unit" ]] &&
+        grep -Fxq "$TS_MARK" "$unit" && grep -Fxq "$TS_MARK" "$TS_CONF"
+}
+
+_ts_pid() {
+    local pid
+    if [[ "$DISTRO" == alpine ]]; then
+        [[ -r "/run/$TS_SVC.pid" ]] && read -r pid <"/run/$TS_SVC.pid" || return 1
+    else
+        pid=$(systemctl show "$TS_SVC" -p MainPID --value 2>/dev/null) || return 1
+    fi
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+    case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
+        "$TS_HOME/tsubasa-tun"|"$TS_HOME/tsubasa-server") printf '%s\n' "$pid" ;;
+        *) return 1 ;;
+    esac
+}
+
+_ts_healthy() {
+    local pid port
+    port=$(_ts_port) && _ts_valid_port "$port" && pid=$(_ts_pid) || return 1
+    ss -H -lunp "sport = :$port" 2>/dev/null | grep -F "pid=$pid," >/dev/null || return 1
+    if grep -Fxq 'mode = "server"' "$TS_CONF"; then
+        ip -4 addr show dev mbts0 2>/dev/null | grep -F 'inet ' >/dev/null || return 1
+    fi
+}
+
+_ts_start() {
+    local attempt
+    svc "$1" "$TS_SVC" || return 1
+    for attempt in {1..12}; do
+        sleep 1
+        _ts_healthy && return 0
+    done
+    _err "未通过 Tsubasa 进程、UDP 监听或网卡检查"
+    return 1
+}
+
+_ts_status() {
+    local pid bin
+    _ts_owned || { _info "Tsubasa 未安装或文件不完整"; return 1; }
+    bin=tsubasa-server
+    [[ -f "$TS_HOME/tsubasa-tun" ]] && bin=tsubasa-tun
+    _info "$bin，内部 UDP $(_ts_port)，$(grep '^fec = ' "$TS_CONF")"
+    if pid=$(_ts_pid); then
+        _info "PID $pid，以下为本次运行的内存数据"
+        awk '/^VmRSS:|^VmHWM:|^Threads:/ {print "  " $0}' "/proc/$pid/status" >&2
+    fi
+    _ts_healthy && { _info "本地服务正常，公网 UDP 映射请用客户端验证"; return 0; }
+    _warn "服务已停止或本地检查未通过"; return 1
+}
+
+_ts_logs() {
+    if [[ "$DISTRO" == alpine ]]; then
+        tail -n 40 "$TS_HOME/service.log" 2>/dev/null || _info "暂无服务日志"
+    else
+        journalctl --no-pager -n 40 -u "$TS_SVC"
+    fi
+}
+
+_ts_remove_files() {
+    local unit
+    unit=$(_ts_unit)
+    if [[ -e "$unit" || -L "$unit" ]]; then
+        [[ ! -L "$unit" ]] && grep -Fxq "$TS_MARK" "$unit" || return 1
+        svc stop "$TS_SVC" >/dev/null 2>&1 || :
+        if _ts_pid >/dev/null || svc status "$TS_SVC"; then
+            _err "服务仍在运行，保留配置以便排查"; return 1
+        fi
+        svc disable "$TS_SVC" >/dev/null 2>&1 || :
+        rm -f "$unit" || return 1
+        if [[ "$DISTRO" != alpine ]]; then
+            rm -f "$SYSTEMD_DIR/$TS_SVC.service.d/90-musicbox-slice.conf"
+            rmdir "$SYSTEMD_DIR/$TS_SVC.service.d" 2>/dev/null || :
+            systemctl daemon-reload || return 1
+        fi
+    fi
+    rm -f "$TS_CONF" "$TS_HOME"/{tsubasa-tun,tsubasa-server,yamabiko.toml,client.txt,service.log} || return 1
+    rmdir "$TS_HOME" 2>/dev/null || _warn "保留了含其他文件的 $TS_HOME"
+    return 0
+}
+
+_ts_activate() {
+    local dir="$1" bin="$2" unit perm=644 client=client.txt
+    unit=$(_ts_unit)
+    [[ "$DISTRO" == alpine ]] && perm=755
+    [[ "$bin" == tsubasa-tun ]] && client=yamabiko.toml
+    _ts_write_service "$bin" >"$dir/unit" &&
+        install -m 755 "$dir/$bin" "$TS_HOME/$bin" &&
+        install -m 600 "$dir/server.toml" "$TS_CONF" &&
+        install -m 600 "$dir/$client" "$TS_HOME/$client" &&
+        _atomic_install_file "$dir/unit" "$unit" "$perm" || return 1
+    if [[ "$DISTRO" != alpine ]]; then
+        _systemd_cpu_attach "$TS_SVC" && systemctl daemon-reload || return 1
+    fi
+    _ts_start start && svc enable "$TS_SVC" && _ts_healthy
+}
+
+_ts_deploy() (
+    local mode="$1" port="$2" endpoint="$3" target="$4" fec="$5" dir unit bin=tsubasa-server
+    local pending=false
+    [[ "$mode" == tun ]] && bin=tsubasa-tun
+    unit=$(_ts_unit)
+    [[ ! -e "$unit" && ! -L "$unit" && ! -e "$TS_HOME" && ! -L "$TS_HOME" ]] || {
+        _err "已存在同名目录或服务，拒绝覆盖"; return 1; }
+    mkdir -p "$(dirname "$TS_HOME")" || return 1
+    dir=$(mktemp -d "${TS_HOME}.stage.XXXXXX") || return 1
+    trap 'if [[ "$pending" == true ]]; then _ts_remove_files || _err "请检查残留服务 $TS_SVC"; fi; rm -rf -- "$dir"' EXIT
+    trap 'exit 1' INT TERM HUP
+    _ts_download "$dir" "$bin" && _ts_profiles "$dir" "$mode" "$port" "$endpoint" "$target" "$fec" || {
+        _err "下载、校验、试运行或创建配置失败"; return 1; }
+    mkdir -m 700 "$TS_HOME" || return 1
+    pending=true
+    if ! _ts_activate "$dir" "$bin"; then
+        _err "安装失败，正在回退本次创建的文件与服务"
+        [[ ! -f "$unit" ]] || _ts_logs
+        return 1
+    fi
+    pending=false
+    _ok "Tsubasa 已安装并设为开机启动，VPS 监听 UDP $port，客户端连接 $endpoint"
+    _info "请确保商家 UDP 映射、安全组和主机防火墙已允许该端口。菜单 3 查看客户端配置。"
+)
+
+_ts_install() (
+    local choice mode port host public endpoint target fec=true
+    [[ ! -e "$TS_HOME" && ! -L "$TS_HOME" && ! -e "$(_ts_unit)" ]] || {
+        _err "已安装或存在同名文件。请先保存客户端配置再卸载重装。"; return 1; }
+    _ts_arch >/dev/null && _ts_os || {
+        _err "支持 Debian / Ubuntu + systemd 或 Alpine + OpenRC，限 x86_64 / aarch64"; return 1; }
+    _ts_resources || _ask_yes "已知低内存风险，仍要继续安装?" || return 1
+    _item 1 "Yamabiko 网关（单客户端，需 TUN、NET_ADMIN 和 IPv4 出口）"
+    _item 2 "转发本机单个 UDP 服务（无需 TUN，仅供 tsubasa-client）"
+    read -rp "  模式 [1，0 返回]: " choice || return 1
+    case "${choice:-1}" in
+        1) mode=tun ;;
+        2) mode=relay ;;
+        0) return 0 ;;
+        *) _err "无效模式"; return 1 ;;
+    esac
+    _info "NAT 机必须有商家分配的 UDP 映射。仅有 TCP 映射无法使用这两种模式。"
+    read -rp "  VPS 内部 UDP 监听端口 [15300]: " port || return 1
+    port="${port:-15300}"
+    _ts_valid_port "$port" || { _err "请填 1–65535，不带前导零"; return 1; }
+    read -rp "  客户端访问的公网 IP 或域名（不含端口）: " host || return 1
+    read -rp "  公网 UDP 端口 [$port]: " public || return 1
+    public="${public:-$port}"
+    if [[ "$mode" == relay ]]; then
+        read -rp "  目标服务端口（仅转发至 127.0.0.1）: " target || return 1
+        _ts_valid_port "$target" && [[ "$target" != "$port" ]] || {
+            _err "目标端口无效或与监听端口相同"; return 1; }
+    fi
+    _ask_yes "关闭 FEC 以减少冗余流量和运算开销?（默认启用）" && fec=false
+    _info "将安装官方 v$TS_VER 非商业授权版，按需安装依赖，启用独立服务。"
+    [[ "$mode" != tun ]] || _warn "运行时将创建 mbts0、开启 IPv4 转发并添加 NAT 规则，正常停止时由上游撤回。"
+    _ask_yes "确认安装?" || return 0
+    _ts_deps "$mode" || { _err "依赖安装失败"; return 1; }
+    endpoint=$(_ts_endpoint "$host" "$public") || { _err "公网地址或端口无效"; return 1; }
+    _ts_port_free "$port" || return 1
+    if [[ "$mode" == tun ]]; then
+        _ts_gateway_ready || return 1
+        target=$(_ts_subnet) || return 1
+        _info "隧道使用 $target.0/30，请确认客户端网络也无冲突"
+    elif ! ss -H -lun "sport = :$target" | grep -q .; then
+        _warn "暂未检测到 UDP $target，请确认目标服务已开启并监听本机回环地址"
+    fi
+    _ts_deploy "$mode" "$port" "$endpoint" "$target" "$fec"
+)
+
+_ts_action() {
+    local file
+    case "$1" in
+        check) _ts_check; return $? ;;
+        install) _ts_install; return $? ;;
+        status) _ts_status; return $? ;;
+    esac
+    _ts_owned || { _err "找不到由 musicbox 管理的完整 Tsubasa 服务"; return 1; }
+    case "$1" in
+        client)
+            file="$TS_HOME/yamabiko.toml"
+            [[ -f "$file" ]] || file="$TS_HOME/client.txt"
+            _info "客户端文件 $file（含密钥，请私下保存，勿公开）"
+            _ask_yes "在当前终端显示密钥和配置?" && cat "$file" ;;
+        start|restart) _ts_start "$1" && _ok "本机 UDP 监听正常" ;;
+        stop) svc stop "$TS_SVC" && _ok "服务已停止，保留开机启动" ;;
+        logs) _ts_logs ;;
+        remove)
+            _ask_yes "停止并移除 Tsubasa 服务、配置与密钥?" || return 0
+            _ts_remove_files && _ok "已移除 Tsubasa" ;;
+        *) return 1 ;;
+    esac
+}
+
+tsubasa_menu() {
+    local choice action
+    while true; do
+        _header
+        _info "Tsubasa v$TS_VER · 独立服务 · 不加入通用订阅或备份"
+        _item 1 "检测架构、资源和网关权限"
+        _item 2 "安装 Tsubasa（Yamabiko 网关 / 单 UDP 转发）"
+        _item 3 "查看客户端配置"
+        _item 4 "服务状态 / 内存峰值"
+        _item 5 "启动"
+        _item 6 "停止"
+        _item 7 "重启"
+        _item 8 "查看日志"
+        _item 9 "卸载 Tsubasa"
+        _item 0 "返回"
+        read -rp "  请选择: " choice || return 0
+        case "$choice" in
+            1) action=check ;; 2) action=install ;; 3) action=client ;;
+            4) action=status ;; 5) action=start ;; 6) action=stop ;;
+            7) action=restart ;; 8) action=logs ;; 9) action=remove ;;
+            0) return 0 ;; *) _err "无效选择"; continue ;;
+        esac
+        _ts_action "$action" || _warn "未完成操作，可查看日志进一步确认"
+        _pause
+    done
+}
+
 do_uninstall() {
     [[ -f "$DB_FILE" || -f "$REALM_CONF" ]] || { _warn "未安装"; return; }
     _header
     echo -e "  ${W}完全卸载${NC}" >&2
     _line
+    [[ ! -f "$TS_CONF" ]] || _warn "完全卸载也会删除独立 Tsubasa 服务及其密钥，请提前保存客户端文件。"
     _ask_yes "确认卸载所有协议与配置?" || return
+    if [[ -f "$TS_CONF" ]]; then
+        _ts_owned && _ts_remove_files || { _err "未能安全移除 Tsubasa，取消完全卸载"; return 1; }
+    fi
 
     if [[ "$DISTRO" == alpine ]] && _udp_limit_saved >/dev/null; then
         set_udp_limit 0 0 || return 1
@@ -15257,6 +15771,7 @@ main_menu() {
         echo -e "  ${D}───────────────────────────────────────────${NC}" >&2
         _item "16" "系统工具 ${D}(更新 / 清理 / BBR / Docker / SSH / swap / DNS / 换源)${NC}"
         _item "17" "一键重装系统 ${D}(Debian / Alpine / Kali / fnOS / Windows)${NC}"
+        _item "18" "Tsubasa 隧道 ${D}(Yamabiko / NAT 机 UDP 转发)${NC}"
         _item "0" "退出"
         _line
 
@@ -15297,6 +15812,7 @@ main_menu() {
             15) realm_menu; skip=true ;;
             16) system_tools_menu; skip=true ;;
             17) reinstall_menu; skip=false ;;
+            18) tsubasa_menu; skip=true ;;
             0)  exit 0 ;;
             *)  _err "无效选择"; skip=true; sleep 1 ;;
         esac
@@ -15357,6 +15873,14 @@ case "${1:-}" in
         check_root; init_db; cert_adopt; cert_ensure_autorenew; exit $? ;;
     --cert-status)
         check_root; init_db; cert_selfheal; show_cert_status; cert_show_renew_task; exit 0 ;;
+    --tsubasa)
+        check_root
+        case "${2:-menu}" in
+            menu) tsubasa_menu ;;
+            check|status) _ts_action "$2" ;;
+            *) _err "用法: $0 --tsubasa [check|status]"; exit 1 ;;
+        esac
+        exit $? ;;
     --realm-restart)
         check_root; init_log; realm_restart_service; exit $? ;;
     --backup)
@@ -15390,6 +15914,7 @@ case "${1:-}" in
   --cert-status     显示证书状态与各协议 SNI
   --firewall-status 审计脚本写入了哪些防火墙规则
   --cert-fix        重新识别现有证书并补齐自动续期链路（恢复备份后用）
+  --tsubasa [check|status]  进入 Tsubasa 菜单、检查网关条件或查看状态
   --realm-restart   重启 Realm 服务（供定时任务调用）
   --backup [路径]   导出配置备份（含协议、用户、证书及 Realm 配置），重装前使用
   --restore <文件> [--only p1,p2]

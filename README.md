@@ -1,13 +1,22 @@
 # musicbox
 
-一个面向 Linux VPS 的交互式代理服务端与系统管理脚本（原名 songbox）。它以 Sing-box + Realm 为主体，并为 Snell 保留独立服务，帮助你在同一台服务器上安装、组合和维护多种 TCP、TLS、WebSocket 与 QUIC 协议；同时内置系统更新、Docker、SSH、虚拟内存、DNS、换源等常用运维工具和一键重装系统。
+**当前脚本版本 `v0.2.2`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
-> 当前脚本版本：`v0.2.0`。项目需要 root 权限，会修改服务、证书、Nginx、防火墙和部分内核网络参数。请先了解变更范围，并仅用于合法、合规的网络用途。
+musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
+
+| 想做什么 | 入口 |
+| --- | --- |
+| 安装常用代理协议 | 主菜单 `1` |
+| 更新已安装的脚本 | 主菜单 `11`，更新完成后重新运行 `mb` |
+| 配置 Realm 端口转发 | 主菜单 `15` |
+| 部署 Tsubasa 隧道 | 主菜单 `18` 或 `mb --tsubasa` |
+
+> 脚本需要 root 权限。不同操作可能修改系统服务、路由、防火墙、证书和内核参数。请只在有权管理的机器上使用，并保留可用的 SSH 或控制台恢复通道。
 
 ## 项目特点
 
 - 多协议共存：一次选择多个协议，按输入顺序完成安装。
-- 统一配置：除 Snell 外的协议由一个 Sing-box 实例集中承载。
+- Sing-box 集中管理常用协议，Snell、Realm 与 Tsubasa 分别运行独立服务。
 - 多实例与多用户：管理端口、凭据、启停状态、到期时间和用户出口。
 - 证书管理：支持 ACME 申请、DNS API、续期、自签证书和现有证书接管。
 - 客户端输出：生成分享链接、终端二维码以及 Clash/Mihomo、Surge、V2Ray 通用订阅。
@@ -25,6 +34,8 @@
 ```mermaid
 flowchart LR
     A["交互式脚本 musicbox.sh"] --> B["状态数据库 db.json"]
+    A --> K["Realm 配置"] --> L["Realm 服务"]
+    A --> M["Tsubasa 配置"] --> N["Tsubasa 服务"]
     B --> C["生成 Sing-box 配置"]
     B --> D["生成 Snell / ShadowTLS 服务"]
     B --> E["生成订阅与分享链接"]
@@ -35,7 +46,7 @@ flowchart LR
     E --> J["Nginx 订阅服务"]
 ```
 
-脚本把 `/etc/vless-reality/db.json` 作为配置数据源。菜单中的安装、用户、路由等操作先更新数据库，再生成 Sing-box、Snell、Nginx、iptables 和服务管理器所需的配置。Sing-box 配置生成失败时，脚本会尽量保留原配置，避免错误配置直接替换正在运行的版本。
+Sing-box 和 Snell 使用 `/etc/vless-reality/db.json` 管理配置。菜单中的安装、用户、路由等操作先更新数据库，再生成 Sing-box、Snell、Nginx、iptables 和服务管理器所需的配置。Sing-box 配置生成失败时，脚本会尽量保留原配置，避免错误配置直接替换正在运行的版本。
 
 Debian、Ubuntu、CentOS 使用 systemd 管理服务，Alpine 使用 OpenRC。配置数据库带锁更新，代理凭据、证书私钥、订阅信息和备份文件会使用私有文件权限保存。
 
@@ -50,8 +61,9 @@ Debian、Ubuntu、CentOS 使用 systemd 管理服务，Alpine 使用 OpenRC。�
 | 其他 Sing-box 入站 | AnyTLS、Shadowsocks 2022、传统 Shadowsocks、SOCKS5、NaïveProxy |
 | ShadowTLS | Shadowsocks 2022 + ShadowTLS v3 |
 | Surge/Snell | Snell v4、v5、v6（跟随官方 6.0.0，支持 default / unshaped / unsafe-raw 模式），以及 Snell v4/v5 + ShadowTLS v3 |
+| 独立隧道 | [Tsubasa](#tsubasa-隧道) 网关或本机单端口 UDP 转发 |
 
-Snell 使用独立二进制和独立服务；其余协议由 Sing-box 统一管理。传统 Shadowsocks 与 Snell 属于单用户协议，其余多数协议支持脚本内的多用户管理。
+传统 Shadowsocks 与 Snell 使用单用户配置。Tsubasa 模块每台 VPS 管理一个实例，网关模式供单个客户端使用。
 
 ## 系统要求
 
@@ -60,7 +72,7 @@ Snell 使用独立二进制和独立服务；其余协议由 Sing-box 统一管�
 - root 权限。
 - 常见架构：`x86_64/amd64`、`aarch64/arm64`；ARMv7/ARMv6 是否可用取决于对应上游组件是否提供构建。
 - Realm 会按本机 glibc 版本自动选择官方构建：glibc ≥ 2.38 用默认构建，2.28–2.37（Oracle Linux 8/9、Ubuntu 22.04、Debian 12 等）用 `-glibc2.28` 构建，更老或 musl 系统用静态 musl 构建；下载后会实测能否运行，不行就换下一个。
-- VPS 至少具有一个可用的公网 IPv4 或 IPv6 地址。
+- 对外提供服务时，需要可达的公网地址或 NAT 端口映射。Tsubasa 两种模式均需可达的 UDP 端口，网关还需要 IPv4 出口。
 - 能访问 GitHub、证书颁发机构和协议组件的下载地址。
 - 云厂商安全组与本机防火墙需要放行实际使用的 TCP/UDP 端口。
 
@@ -97,7 +109,7 @@ mb
 vless
 ```
 
-基本使用流程：
+如果只使用 Tsubasa，可直接进入主菜单第 `18` 项，无需先安装 Sing-box。其他代理协议按以下步骤配置。
 
 1. 运行脚本，选择“安装协议”。
 2. 输入一个或多个协议编号，例如 `1 8 9`。
@@ -129,7 +141,7 @@ vless
 
 ### 订阅与客户端配置
 
-脚本在首次安装协议时就会生成以下本地订阅文件，并在新增、替换、删除协议，修改协议地址/SNI、用户启停或节点名称后自动刷新。这个过程不要求启用 Nginx 订阅服务：
+首次安装常规代理协议时，脚本会生成以下本地订阅文件，并在新增、替换、删除协议，修改协议地址/SNI、用户启停或节点名称后自动刷新。这个过程不要求启用 Nginx 订阅服务：
 
 - Clash / Mihomo YAML
 - Surge 配置（兼容版 `/surge`：不含 VLESS，适用于全部 Surge 版本）
@@ -151,14 +163,57 @@ vless
 - 使用 Realm 建立中转机到落地机的 TCP/UDP 端口转发。
 - 分流规则选择“仅 IPv4 / 仅 IPv6”时，域名与 geosite 规则只决定出站的解析策略，不再附加 `ip_version` 匹配条件（sing-box 对域名目标不匹配 `ip_version`，v0.1.x 中这类规则实际从未命中）。
 
+### Tsubasa 隧道
+
+脚本从 [Tsubasa v1.0.0-rc.2.5](https://github.com/AFK-in-RL/tsubasa/releases/tag/v1.0.0-rc.2.5) 下载 Linux 静态程序，核对 SHA-256、版本和架构后安装，无需在 VPS 上编译 Go。上游采用 PolyForm Noncommercial 许可证。建议 [Yamabiko 客户端](https://github.com/AFK-in-RL/yamabiko/releases/tag/v1.0.0-rc.2.5) 与服务端使用同一版本。
+
+| 系统 | 服务管理 | 支持的架构 |
+| --- | --- | --- |
+| Debian、Ubuntu | systemd | x86_64 / amd64、aarch64 / arm64 |
+| Alpine Linux | OpenRC | x86_64 / amd64、aarch64 / arm64 |
+
+本模块暂不支持 CentOS、32 位 x86 和 ARMv7。Alpine 请先安装 Bash。
+
+#### 选择运行模式
+
+| 模式 | 服务端与客户端 | 适用条件 |
+| --- | --- | --- |
+| Yamabiko 网关 | `tsubasa-tun` 配合 Yamabiko | 转发客户端的 IPv4 流量。需要 `/dev/net/tun`、`CAP_NET_ADMIN`、IPv4 默认路由、可用的 IPv4 出口和 NAT 权限。 |
+| 本机单端口 UDP 转发 | `tsubasa-server` 配合 `tsubasa-client` | 无需 TUN。仅转发至本机 `127.0.0.1` 上的一个 UDP 端口。目标服务须监听回环或通配地址。该模式无法接入 Yamabiko。 |
+
+#### 安装与检查
+
+1. 以 root 身份执行 `mb --tsubasa check` 查看系统、内存和网关权限。没有 TUN 的机器可评估单端口转发模式。
+2. 进入主菜单 `18`，选择 `2` 安装。按提示选择模式，填写 VPS 内部监听端口、公网地址和公网 UDP 端口。FEC 默认开启，可在安装时关闭以减少冗余流量。
+3. 安装成功后，在 Tsubasa 子菜单选择 `3` 查看客户端配置。网关模式请将 `yamabiko.toml` 安全复制到客户端，转发模式请参阅 `client.txt`。两份文件均含密钥，勿上传仓库或公开截图。
+4. 执行 `mb --tsubasa status` 检查进程和本地 UDP 监听，再从外部网络连接验证。子菜单 `5`、`6`、`7` 可启动、停止、重启服务，`8` 查看日志。停止服务会保留开机启动设置。
+
+**NAT 端口示例**
+
+假设商家将公网 `edge.example.org:35300/udp` 映射到 VPS 的 `15300/udp`，安装时按下表填写。
+
+| 提示 | 填写内容 |
+| --- | --- |
+| VPS 内部 UDP 监听端口 | `15300` |
+| 客户端访问的公网 IP 或域名 | `edge.example.org` |
+| 公网 UDP 端口 | `35300` |
+
+请核对商家映射、安全组和主机防火墙。只有 TCP 映射时，这两种模式均不可用。网关会创建 `mbts0`、开启 IPv4 转发并添加 NAT 规则，正常停止时上游程序会撤回相应变更。两端都应避免隧道网段与现有 VPN、Docker 或局域网冲突。
+
+**小内存 VPS**
+
+启动时的密钥派生约需 64 MiB，Go 运行时及网络缓冲还会消耗额外内存。脚本综合系统与 cgroup 信息，在有效内存低于 192 MiB、估算余量低于 96 MiB 或无法确认内存时提示风险。这些数值仅用于安装提醒。可在状态页查看当前驻留内存 `VmRSS` 和本次进程的峰值 `VmHWM`。
+
 ### NAT 机资源限制
 
 在「管理协议服务」中设置，修改即时生效、重启后保留：
 
 | 功能 | systemd（Debian / Ubuntu / RHEL 系） | Alpine OpenRC |
 | --- | --- | --- |
-| CPU 限额 | Sing-box、Realm、Snell 共同放入 `mbproxy.slice`，在 slice 上设置 `CPUQuota`，限制合计用量 | 作用于 Sing-box 的 OpenRC cgroup |
+| CPU 限额 | Sing-box、Realm、Snell 和已安装的 Tsubasa 共同放入 `mbproxy.slice`，在 slice 上设置 `CPUQuota`，限制合计用量 | 作用于 Sing-box 的 OpenRC cgroup |
 | UDP 限速 | `musicbox-udp-limit.service` + nftables，按方向限速 TUIC / Hysteria2（可选 Realm）端口 | `songbox-udp-limit` OpenRC 服务 |
+
+Alpine 的 CPU 限额只约束 Sing-box。两种服务管理方式下，内置 UDP 限速都不覆盖 Tsubasa。
 
 `100%` 等于一个 vCPU。LXC / OpenVZ 等容器 VPS 若未开放 cgroup CPU 控制器，限额无法生效，脚本会明确提示；UDP 限速需要 nftables 与 `NET_ADMIN` 权限。TCP 流量由拥塞控制自行收敛，CPU 限额会同时约束其处理开销。
 
@@ -261,7 +316,10 @@ tc qdisc show
 | `vless --cert-check` | 检查证书并在剩余不足 20 天时续期 |
 | `vless --cert-status` | 显示证书状态和协议 SNI |
 | `vless --cert-fix` | 接管现有证书并修复续期任务 |
-| `vless --realm-status` | 显示 Realm 状态与转发规则 |
+| `vless --realm-restart` | 重启 Realm 服务 |
+| `mb --tsubasa` | 打开 Tsubasa 管理菜单 |
+| `mb --tsubasa check` | 检查架构、内存和网关条件 |
+| `mb --tsubasa status` | 查看服务状态、UDP 监听和内存占用 |
 | `vless --firewall-status` | 审计脚本写入的防火墙规则 |
 | `vless --backup [路径]` | 导出配置、用户、密钥和证书备份 |
 | `vless --list-backup <文件>` | 只读查看备份中的协议、端口和用户数 |
@@ -271,7 +329,9 @@ tc qdisc show
 | `vless --udp-limit [接收 发送 [--realm\|--no-realm] \| 0]` | 查看或设置 UDP 端口限速（Mbps） |
 | `vless --help` | 查看命令行帮助 |
 
-备份示例：
+**Tsubasa 需单独备份。** 通用订阅、`--backup` 和 `--restore` 均不包含 Tsubasa。重装系统前，请将 `/opt/musicbox-tsubasa/` 中的配置和客户端文件另行加密保存。
+
+以下命令可用于常规配置的备份和检查。
 
 ```bash
 vless --backup /root/musicbox-backup.tar.gz
@@ -305,6 +365,9 @@ SONGBOX_RESTORE_SHA256='<64位哈希>' vless --restore /root/musicbox-backup.tar
 | `/etc/vless-reality/certs/` | 证书和私钥 |
 | `/etc/vless-reality/ruleset/` | geosite/geoip 规则集缓存 |
 | `/usr/local/bin/sing-box` | Sing-box 二进制 |
+| `/opt/musicbox-tsubasa/server.toml` | Tsubasa 服务端配置，含密钥 |
+| `/opt/musicbox-tsubasa/yamabiko.toml` 或 `/opt/musicbox-tsubasa/client.txt` | 按模式生成的客户端文件，含密钥 |
+| `/etc/systemd/system/musicbox-tsubasa.service` 或 `/etc/init.d/musicbox-tsubasa` | Tsubasa 服务单元 |
 | `/usr/local/bin/musicbox.sh` | 安装后的规范管理脚本 |
 | `/usr/local/bin/songbox.sh` | v0.1.x 旧路径，升级后为指向 `musicbox.sh` 的兼容链接 |
 | `/usr/local/bin/vless-server.sh` | 兼容旧安装的符号链接 |
@@ -319,9 +382,11 @@ SONGBOX_RESTORE_SHA256='<64位哈希>' vless --restore /root/musicbox-backup.tar
 
 ## 卸载与恢复
 
-主菜单中的“完全卸载”会停止服务，清理脚本生成的服务单元、Nginx 配置、数据库配置和防火墙统计规则。为便于重新安装，默认会保留协议二进制和证书目录。
+主菜单中的“完全卸载”会停止服务，清理脚本生成的服务单元、Nginx 配置、数据库配置和防火墙统计规则。Sing-box、Snell 的程序文件及证书目录默认保留。
 
-如果曾启用第 `9` 项网络优化，并希望恢复原有 sysctl，请先进入网络优化菜单，选择“移除本脚本写入的配置”，它会同时移除模块加载文件与启动后复核服务；部分内核状态需要重启后才会完全回到默认值。完全卸载只清理 `vless-*` 服务，不会移除网络优化。
+若只移除 Tsubasa，进入主菜单 `18`，再选子菜单 `9`。该操作和主菜单的“完全卸载”都会删除本模块管理的 Tsubasa 服务、程序、配置与密钥。重新安装会生成新密钥，请同步更新客户端。
+
+如果曾启用第 `9` 项网络优化，并希望恢复原有 sysctl，请先进入网络优化菜单，选择“移除本脚本写入的配置”，它会同时移除模块加载文件与启动后复核服务；部分内核状态需要重启后才会完全回到默认值。完全卸载不会移除网络优化。
 
 执行完全卸载或系统重装前，建议先运行：
 
@@ -340,7 +405,17 @@ vless --backup
 
 ## 更新
 
-可在主菜单选择“检查脚本更新”，也可以重新下载最新版 `musicbox.sh`。
+已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务。
+
+### v0.2.2
+
+- 主菜单第 `18` 项管理 Tsubasa，可选择 Yamabiko 网关或本机单 UDP 端口转发。
+- 支持单独设置 NAT 内外端口、检查网关权限、查看内存峰值和安装失败回退。
+- 版本测试会核对脚本头部、运行时版本和 README 中的当前版本。可在仓库根目录执行 `bash tests/test_name_compat.sh` 和 `bash tests/test_tsubasa.sh` 做离线检查。
+
+### v0.2.1
+
+修复 acme.sh 3.1.8 起拒绝 `-k ec-256` 导致的证书申请失败，改用 `ec-384`。
 
 ### 从 songbox 升级到 musicbox
 

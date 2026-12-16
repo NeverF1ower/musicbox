@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.2.1 [Sing-box + Realm 统一管理]（原 songbox）
+#  musicbox v0.2.2 [Sing-box + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -39,6 +39,11 @@ fi
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS），需 Surge iOS 6.0+ / Mac 6.12+
 #
+#  v0.2.2:
+#    • 菜单 18：独立管理 Tsubasa，可选择 Yamabiko 网关或本机单端口 UDP 转发
+#    • 分开设置 NAT 内外端口，检查架构、内存、TUN 权限和本地监听
+#    • 支持 --tsubasa、--tsubasa check 和 --tsubasa status
+#
 #  v0.2.1:
 #    • 修复：acme.sh 3.1.8 起拒绝 -k ec-256，证书申请直接失败；改用 ec-384
 #
@@ -62,7 +67,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.2.1"
+readonly VERSION="0.2.2"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
@@ -168,7 +173,7 @@ _pause() { echo "" >&2; read -rp "  按回车继续..." _; }
 _header() {
     clear; echo "" >&2
     _dline
-    echo -e "      ${W}${SCRIPT_NAME}${NC}  ${C}v${VERSION}${NC} ${Y}[Sing-box + Realm]${NC}" >&2
+    echo -e "      ${W}${SCRIPT_NAME}${NC}  ${C}v${VERSION}${NC} ${Y}[Sing-box + Realm + Tsubasa]${NC}" >&2
     echo -e "      ${D}作者: ${AUTHOR}   快捷命令: mb / vless${NC}" >&2
     [[ -n "$REPO_URL" ]] && echo -e "      ${D}${REPO_URL}${NC}" >&2
     _dline

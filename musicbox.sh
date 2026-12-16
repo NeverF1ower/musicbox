@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.2.2 [Sing-box + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.2.3 [Sing-box + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -39,6 +39,10 @@ fi
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS），需 Surge iOS 6.0+ / Mac 6.12+
 #
+#  v0.2.3:
+#    • 网关生成 Yamabiko 节点订阅与本机 SOCKS5 配置，可选并入 Clash 手动组
+#    • 独立 HTTPS 订阅需主动开启，支持单独撤销
+#
 #  v0.2.2:
 #    • 菜单 18：独立管理 Tsubasa，可选择 Yamabiko 网关或本机单端口 UDP 转发
 #    • 分开设置 NAT 内外端口，检查架构、内存、TUN 权限和本地监听
@@ -67,7 +71,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.2.2"
+readonly VERSION="0.2.3"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
@@ -10476,6 +10480,16 @@ _subscription_files_current() {
     uuid=$(head -1 "$CFG/sub_uuid" 2>/dev/null | tr -d '\r\n')
     [[ "$uuid" =~ ^[0-9a-fA-F-]{16,64}$ ]] || return 1
     dir="$CFG/subscription/$uuid"
+    if [[ -f "$TS_HOME/clash.port" || -f "$TS_HOME/sub.token" ]]; then
+        [[ -s "$TS_HOME/yamabiko.txt" && -s "$TS_HOME/yamabiko-socks.toml" && -s "$TS_HOME/yamabiko-nodes.toml" ]] || return 1
+        for f in "$TS_CONF" "$TS_HOME/yamabiko.toml" "$TS_HOME/clash.port"; do
+            [[ "$f" -nt "$dir/clash.yaml" ]] && return 1
+        done
+        if [[ -f "$TS_HOME/sub.token" ]]; then
+            local ts_uuid ts_token
+            _ts_public_state && [[ "$ts_uuid" == "$uuid" && -s "$dir/yamabiko-$ts_token.txt" ]] || return 1
+        fi
+    fi
     # 旧版本没有 surge-vless.conf，缺文件即视为过期，升级后自动补齐
     for f in $SUB_FILES; do
         [[ -f "$dir/$f" ]] || return 1
@@ -10487,7 +10501,7 @@ _subscription_files_current() {
 }
 
 ensure_subscription_files() {
-    [[ -n "$(db_all_protocols)" ]] || return 0
+    [[ -n "$(db_all_protocols)" || -f "$TS_HOME/clash.port" || -f "$TS_HOME/sub.token" ]] || return 0
     _subscription_files_current && return 0
     _info "补齐或刷新本地订阅文件..."
     _refresh_subscription_files
@@ -10540,6 +10554,19 @@ gen_clash_sub() {
         done < <(db_instances "$core" "$proto")
     done
 
+    # 本机桥接只能由用户手选，避免未运行 Yamabiko 时 Auto 测速失败。
+    local manual="$names" bridge="" label
+    if [[ "${1:-}" != skip-ts && -f "$TS_HOME/clash.port" ]] && _ts_gateway_profile; then
+        bridge=$(_ts_bridge_port) || return 1
+        label="Tsubasa-Yamabiko-$bridge"
+        body+="  - name: $label
+    type: socks5
+    server: 127.0.0.1
+    port: $bridge
+    udp: true
+"
+        manual+="      - $label"$'\n'
+    fi
     cat <<EOF
 mixed-port: 7897
 allow-lan: false
@@ -10548,13 +10575,23 @@ log-level: info
 ipv6: true
 external-controller: 127.0.0.1:9090
 
-proxies:
-${body}
+EOF
+    if [[ -n "$manual" ]]; then
+        printf 'proxies:\n%s\n' "$body"
+    else
+        # 删除最后一个节点后，不让空组使配置失效或回退到直连。
+        printf 'proxies: []\n\n'
+        manual='      - REJECT'
+    fi
+    cat <<EOF
 proxy-groups:
   - name: Proxy
     type: select
     proxies:
-${names}
+${manual}
+EOF
+    if [[ -n "$names" ]]; then
+        cat <<EOF
   - name: Auto
     type: url-test
     url: http://www.gstatic.com/generate_204
@@ -10562,10 +10599,13 @@ ${names}
     tolerance: 50
     proxies:
 ${names}
-rules:
-  - GEOIP,CN,DIRECT
-  - MATCH,Proxy
 EOF
+    fi
+    echo 'rules:'
+    if [[ -n "${bridge:-}" ]]; then
+        printf '%s\n' '  - PROCESS-NAME,yamabiko.exe,DIRECT' '  - PROCESS-NAME,yamabiko,DIRECT'
+    fi
+    printf '%s\n' '  - GEOIP,CN,DIRECT' '  - MATCH,Proxy'
 }
 
 # 生成一个 Clash/Mihomo 代理条目（块状 YAML，2/4/6 空格缩进）
@@ -10769,7 +10809,19 @@ EOF
 }
 
 generate_sub_files() {
-    local uuid dir stage f
+    local uuid dir stage f bridge_mode=normal
+    if [[ -f "$TS_HOME/clash.port" || -f "$TS_HOME/sub.token" ]]; then
+        if ! _ts_export; then
+            [[ ! -f "$TS_HOME/sub.token" ]] || _ts_unpublish
+            if [[ "${1:-}" == require-ts ]]; then
+                _err "无法导出 Yamabiko 配置，请检查网关"
+                return 1
+            fi
+            # 网关损坏时仍须刷新其他协议，特别是已撤销的账户。
+            _warn "网关配置异常，暂从 Clash 移除本机入口，其他协议照常刷新"
+            bridge_mode=skip-ts
+        fi
+    fi
     uuid=$(get_sub_uuid) || return 1
     dir="$CFG/subscription/$uuid"
     mkdir -p "$CFG/subscription" "$dir" || { _err "无法创建订阅目录"; return 1; }
@@ -10777,7 +10829,7 @@ generate_sub_files() {
     stage=$(mktemp -d "$CFG/subscription/.generate.XXXXXX") || {
         _err "无法创建订阅文件暂存目录"; return 1; }
     if ! gen_v2ray_sub >"$stage/base64" ||
-       ! gen_clash_sub >"$stage/clash.yaml" ||
+       ! gen_clash_sub "$bridge_mode" >"$stage/clash.yaml" ||
        ! gen_surge_sub >"$stage/surge.conf" ||
        ! gen_surge_vless_sub >"$stage/surge-vless.conf"; then
         rm -rf "$stage"
@@ -10793,6 +10845,10 @@ generate_sub_files() {
     done
     rm -rf "$stage"
     _ensure_sub_nginx_routes "$uuid" "$dir"
+    if [[ -f "$TS_HOME/sub.token" ]] && ! _ts_public_sync; then
+        _ts_unpublish || return 1
+        _warn "单独的 Yamabiko 发布已停用，请检查 HTTPS 订阅后重新开启"
+    fi
     _ok "订阅文件已生成"
 }
 
@@ -10872,6 +10928,7 @@ setup_subscription() {
     if [[ -f "$CFG/sub.info" && -f "$CFG/sub_uuid" ]] &&
        _ask_yes "检测到已有订阅服务，是否重新生成 UUID（旧链接失效）?"; then
         local old; old=$(get_sub_uuid) || return 1
+        _ts_unpublish || return 1
         rm -rf "$CFG/subscription/$old" "$CFG/sub_uuid"
         _ok "订阅 UUID 已重置"
     fi
@@ -10891,6 +10948,8 @@ setup_subscription() {
     local https="true"
     _ask_yes "启用 HTTPS?（自签证书部分客户端可能无法拉取，可选 n 用 HTTP）" || https="false"
 
+    # 重建站点前撤销旧链接，避免改变域名、切换 HTTP 时继续发布密钥。
+    _ts_unpublish || return 1
     generate_sub_files || return 1
     local uuid dir conf_dir conf
     uuid=$(get_sub_uuid); dir="$CFG/subscription/$uuid"
@@ -10954,6 +11013,10 @@ show_sub_links() {
     echo -e "  ${W}订阅链接${NC}" >&2
     _line
     echo -e "  ${Y}Clash / Mihomo:${NC}  ${G}${base}/clash${NC}" >&2
+    if [[ -f "$TS_HOME/sub.token" ]]; then
+        local link
+        if link=$(_ts_public_url); then printf '  Yamabiko    %s\n' "$link" >&2; fi
+    fi
     echo -e "  ${Y}Surge 兼容版:${NC}    ${G}${base}/surge${NC}" >&2
     echo -e "  ${Y}Surge VLESS 版:${NC}  ${G}${base}/surge-vless${NC}" >&2
     echo -e "  ${Y}V2Ray / 通用:${NC}    ${G}${base}/v2ray${NC}" >&2
@@ -11002,6 +11065,7 @@ manage_subscription() {
                 3) setup_subscription; _pause ;;
                 5) set_node_name; _pause ;;
                 4)
+                    _ts_unpublish || { _pause; continue; }
                     rm -f /etc/nginx/conf.d/vless-sub.conf /etc/nginx/http.d/vless-sub.conf "$CFG/sub.info"
                     local others; others=$(ls /etc/nginx/conf.d/*.conf /etc/nginx/http.d/*.conf 2>/dev/null | wc -l)
                     if [[ "$others" -eq 0 ]]; then svc stop nginx 2>/dev/null; _info "Nginx 已停止"
@@ -13329,6 +13393,188 @@ EOF
     fi >"$dir/client.txt"
 }
 
+# 仅支持脚本管理的网关。始终使用客户端的外部地址，不能从 listen 推算 NAT 映射。
+_ts_gateway_profile() {
+    _ts_owned && [[ -f "$TS_HOME/yamabiko.toml" && ! -L "$TS_HOME/yamabiko.toml" ]] &&
+        grep -Fxq 'mode = "server"' "$TS_CONF"
+}
+
+_ts_bridge_port() {
+    local p=17891
+    if [[ -f "$TS_HOME/clash.port" ]]; then
+        p=$(cat "$TS_HOME/clash.port") || return 1
+    fi
+    _ts_valid_port "$p" && (( p >= 1024 && p != 7897 && p != 9090 )) || return 1
+    echo "$p"
+}
+
+# 序列化一行原生订阅。节点 URI 不能保存网段和 FEC，同时输出可直接加载的 TOML。
+# 不 source 配置，不将密码作为外部命令参数，也不把 TOML 放到 Nginx 目录。
+_ts_export() (
+    umask 077
+    local cfg="$TS_HOME/yamabiko.toml" key ep fec ip prefix port uri stage file url
+    _ts_gateway_profile || { _err "仅 Yamabiko 网关支持订阅，单端口 UDP 转发请使用 client.txt"; return 1; }
+    port=$(_ts_bridge_port) || return 1
+    key=$(sed -n 's/^password = "\([a-f0-9]*\)"$/\1/p' "$cfg")
+    ep=$(sed -n 's/^exits = \["musicbox=\([^"]*\)"\]$/\1/p' "$cfg")
+    ip=$(sed -n 's/^tun-addr = "\([0-9.]*\)\/30"$/\1/p' "$cfg")
+    fec=$(sed -n 's/^fec = \(.*\)$/\1/p' "$TS_CONF")
+    prefix=${ip%.2}
+    [[ "$key" =~ ^[0-9a-f]{64}$ && "$key" == "$(sed -n 's/^password = "\([^"]*\)"$/\1/p' "$TS_CONF")" &&
+       "$ep" == *:* && "$ip" == "$prefix.2" && ( "$fec" == true || "$fec" == false ) ]] &&
+        _is_valid_ipv4 "$ip" && grep -Fxq "tun-addr = \"$prefix.1/30\"" "$TS_CONF" &&
+        grep -Fxq 'obfs = true' "$TS_CONF" &&
+        [[ "$ep" == "$(_ts_endpoint "${ep%:*}" "${ep##*:}")" ]] || {
+            _err "网关与客户端参数缺失或不匹配，请检查公网端点、密钥和隧道地址"; return 1; }
+    # Yamabiko 将 obfs=none 作为关闭。上游允许双方使用不同的发送前缀。
+    uri="tsubasa://$key@$ep?transport=udp&obfs=tls#Tsubasa-${ep//[\[\]]/}"
+    stage=$(mktemp -d "$TS_HOME/.export.XXXXXX") || return 1
+    trap 'rm -rf -- "$stage"' EXIT
+    printf '%s\n' "$uri" >"$stage/yamabiko.txt" || return 1
+    for file in yamabiko-nodes.toml yamabiko-socks.toml; do
+        {
+            if [[ "$file" == yamabiko-nodes.toml ]]; then
+                printf 'nodes = ["%s"]\n' "$uri"
+            else
+                printf 'socks-listen = "127.0.0.1:%s"\npassword = "%s"\nexits = ["musicbox=%s"]\n' "$port" "$key" "$ep"
+            fi
+            printf 'tun-addr = "%s/30"\ntransport = "udp"\npaths = 1\n\n[fec]\nenabled = %s\n\n[obfs]\nenabled = true\n\n[streams]\ntcp = true\nudp = false\n' "$ip" "$fec"
+        } >"$stage/$file" || return 1
+    done
+    if url=$(_ts_public_url); then
+        printf '\n[subscription]\nurl = "%s"\nnodes = ["%s"]\n' "$url" "$uri" >>"$stage/yamabiko-nodes.toml" || return 1
+    fi
+    for file in yamabiko.txt yamabiko-nodes.toml yamabiko-socks.toml; do
+        chmod 600 "$stage/$file" && mv -f "$stage/$file" "$TS_HOME/$file" || return 1
+    done
+)
+
+_ts_sub_enable() {
+    local port="${1:-}" old="" uuid
+    _ts_gateway_profile || { _err "仅 Yamabiko 网关支持订阅"; return 1; }
+    [[ ! -f "$TS_HOME/clash.port" ]] || old=$(_ts_bridge_port) || return 1
+    port="${port:-${old:-17891}}"
+    _ts_valid_port "$port" && (( port >= 1024 && port != 7897 && port != 9090 )) || {
+        _err "本机 SOCKS5 端口应在 1024–65535 之间，避开 7897 和 9090"; return 1; }
+    if [[ -e "$DB_FILE" ]] && ! jq -e 'type == "object"' "$DB_FILE" >/dev/null 2>&1; then
+        _err "无法读取现有协议库，保留原订阅。请先检查 jq 和 db.json"; return 1
+    fi
+    (umask 077; printf '%s\n' "$port" >"$TS_HOME/clash.port.new") &&
+        mv -f "$TS_HOME/clash.port.new" "$TS_HOME/clash.port" || return 1
+    if ! generate_sub_files require-ts; then
+        if [[ -n "$old" ]]; then
+            printf '%s\n' "$old" >"$TS_HOME/clash.port"
+        else
+            rm -f "$TS_HOME/clash.port"
+        fi
+        _ts_export || :
+        return 1
+    fi
+    uuid=$(get_sub_uuid) || return 1
+    _info "Clash 配置 $CFG/subscription/$uuid/clash.yaml（原 /clash 地址不变）"
+    _info "电脑上运行 yamabiko -config yamabiko-socks.toml，再手动选 Tsubasa-Yamabiko-$port"
+    _info "客户端文件在 $TS_HOME，原生订阅 yamabiko.txt，完整配置 yamabiko-nodes.toml。请私下复制。"
+    [[ -f "$TS_HOME/sub.token" ]] || _info "原生节点仅保存在本地。需要 HTTPS 链接可用 mb --tsubasa publish"
+    return 0
+}
+
+_ts_sub_disable() {
+    [[ -f "$TS_HOME/clash.port" ]] || return 0
+    rm -f "$TS_HOME/clash.port" || return 1
+    if ! generate_sub_files; then
+        _warn "请检查订阅文件并重新生成，旧的 Clash 文件可能还含本机入口"
+        return 1
+    fi
+    _ok "已从 Clash 移除本机入口"
+}
+
+# 专用令牌不写入常规订阅或 Nginx 配置。HTTPS 路由只匹配一个固定长度的文件名。
+_ts_public_state() {
+    [[ -f "$TS_HOME/sub.token" && ! -L "$TS_HOME/sub.token" ]] || return 1
+    read -r ts_uuid ts_token <"$TS_HOME/sub.token" &&
+        [[ "$ts_uuid" =~ ^[a-fA-F0-9-]{16,64}$ && "$ts_token" =~ ^[a-f0-9]{64}$ ]]
+}
+
+_ts_public_base() {
+    local host
+    _load_sub_info && [[ "$sub_https" == true && "$sub_uuid" == "$(head -1 "$CFG/sub_uuid" 2>/dev/null)" ]] || return 1
+    host="${sub_domain:-$(get_ipv4)}"
+    [[ -n "$host" ]] || host=$(get_ipv6)
+    _is_valid_host "$host" || return 1
+    printf 'https://%s/sub/%s/yamabiko' "$(_fmt_hostport "$host" "$sub_port")" "$sub_uuid"
+}
+
+_ts_public_url() {
+    local ts_uuid ts_token base
+    _ts_public_state && base=$(_ts_public_base) && [[ "$base" == */sub/"$ts_uuid"/yamabiko ]] || return 1
+    printf '%s/%s\n' "$base" "$ts_token"
+}
+
+_ts_unpublish() {
+    local ts_uuid ts_token
+    [[ -f "$TS_HOME/sub.token" ]] || return 0
+    _ts_public_state || { _err "原生订阅令牌文件异常，请检查 $TS_HOME/sub.token"; return 1; }
+    rm -f "$CFG/subscription/$ts_uuid/yamabiko-$ts_token.txt" "$TS_HOME/sub.token" || return 1
+    # 更新离线配置，清除不再使用的 URL。
+    _ts_export >/dev/null 2>&1 || rm -f "$TS_HOME/yamabiko-nodes.toml"
+    _ok "已撤销 Yamabiko 订阅链接，已下载的密钥仍有效"
+}
+
+_ts_public_sync() (
+    local ts_uuid ts_token dir tmp
+    _ts_public_state && _ts_public_url >/dev/null || return 1
+    dir="$CFG/subscription/$ts_uuid"
+    [[ -d "$dir" && ! -L "$dir" && -s "$TS_HOME/yamabiko.txt" ]] || return 1
+    # 暂存目录不可遍历，避免在公开目录中出现可猜测的临时文件。
+    tmp=$(mktemp -d "$CFG/subscription/.yamabiko.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    install -m 644 "$TS_HOME/yamabiko.txt" "$tmp/node" &&
+        mv -f "$tmp/node" "$dir/yamabiko-$ts_token.txt"
+)
+
+_ts_nginx_route() (
+    local uuid="$1" port="$2" dir="$CFG/subscription/$1" conf line tmp
+    conf="$(_nginx_conf_dir)/vless-sub.conf"
+    [[ -f "$conf" && ! -L "$conf" ]] && check_cmd nginx &&
+        grep -Fq "listen $port ssl;" "$conf" &&
+        grep -Fq "location = /sub/$uuid/clash " "$conf" || {
+            _err "未找到匹配的 musicbox HTTPS 订阅站点"; return 1; }
+    line="    location ~ \"^/sub/$uuid/yamabiko/([a-f0-9]{64})$\" { alias $dir/yamabiko-\$1.txt; default_type text/plain; access_log off; log_not_found off; open_file_cache off; add_header Cache-Control no-store always; }"
+    tmp=$(mktemp -d "${conf}.stage.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    cp -p "$conf" "$tmp/bak" && cp -p "$conf" "$tmp/new" || return 1
+    if ! grep -Fxq "$line" "$conf"; then
+        awk -v marker="location = /sub/$uuid/clash " -v route="$line" '
+            {print} index($0,marker) {print route; n++} END {if(n!=1) exit 1}' "$conf" >"$tmp/new" &&
+            mv -f "$tmp/new" "$conf" || return 1
+    fi
+    if ! nginx -t >/dev/null 2>&1 || ! nginx -s reload >/dev/null 2>&1; then
+        mv -f "$tmp/bak" "$conf"
+        _err "Nginx 检查或重载失败，已还原原配置"
+        return 1
+    fi
+)
+
+_ts_publish() {
+    local token url
+    _ts_gateway_profile || { _err "仅 Yamabiko 网关支持订阅"; return 1; }
+    _ts_public_base >/dev/null || {
+        _err "请先在主菜单 6 启用 HTTPS 订阅，并使用客户端信任的证书"; return 1; }
+    _ts_nginx_route "$sub_uuid" "$sub_port" || return 1
+    if [[ ! -f "$TS_HOME/sub.token" ]]; then
+        token=$(openssl rand -hex 32) && [[ "$token" =~ ^[a-f0-9]{64}$ ]] || return 1
+        (umask 077; printf '%s %s\n' "$sub_uuid" "$token" >"$TS_HOME/sub.token") || return 1
+    fi
+    if ! url=$(_ts_public_url) || ! _ts_export || ! _ts_public_sync; then
+        _ts_unpublish
+        _err "发布失败，已尝试撤销专用链接"
+        return 1
+    fi
+    _info "Yamabiko 专用 HTTPS 订阅（链接含凭据，请勿分享）"
+    printf '  %s\n' "$url" >&2
+    _info "NAT 机器请检查外部 TCP 端口。客户端可直接用 $TS_HOME/yamabiko-nodes.toml"
+}
+
 _ts_write_service() {
     local bin="$1"
     if [[ "$DISTRO" == alpine ]]; then
@@ -13454,7 +13700,9 @@ _ts_remove_files() {
             systemctl daemon-reload || return 1
         fi
     fi
+    _ts_unpublish || return 1
     rm -f "$TS_CONF" "$TS_HOME"/{tsubasa-tun,tsubasa-server,yamabiko.toml,client.txt,service.log} || return 1
+    rm -f "$TS_HOME"/{yamabiko.txt,yamabiko-socks.toml,yamabiko-nodes.toml,clash.port,clash.port.new} || return 1
     rmdir "$TS_HOME" 2>/dev/null || _warn "保留了含其他文件的 $TS_HOME"
     return 0
 }
@@ -13498,6 +13746,10 @@ _ts_deploy() (
     pending=false
     _ok "Tsubasa 已安装并设为开机启动，VPS 监听 UDP $port，客户端连接 $endpoint"
     _info "请确保商家 UDP 映射、安全组和主机防火墙已允许该端口。菜单 3 查看客户端配置。"
+    if [[ "$mode" == tun ]]; then
+        _ts_export || _warn "本地节点文件生成失败，可使用 mb --tsubasa sub 重试"
+        _info "菜单 10 可将本机 Yamabiko 入口并入 Clash，菜单 11 单独发布原生订阅。"
+    fi
 )
 
 _ts_install() (
@@ -13554,6 +13806,11 @@ _ts_action() {
     esac
     _ts_owned || { _err "找不到由 musicbox 管理的完整 Tsubasa 服务"; return 1; }
     case "$1" in
+        export) _ts_export && _info "已导出至 $TS_HOME，含 yamabiko.txt、yamabiko-nodes.toml 和 yamabiko-socks.toml，请私下保存" ;;
+        sub) _ts_sub_enable "${2:-}" ;;
+        sub-off) _ts_sub_disable ;;
+        publish) _ts_publish ;;
+        unpublish) _ts_unpublish ;;
         client)
             file="$TS_HOME/yamabiko.toml"
             [[ -f "$file" ]] || file="$TS_HOME/client.txt"
@@ -13564,7 +13821,7 @@ _ts_action() {
         logs) _ts_logs ;;
         remove)
             _ask_yes "停止并移除 Tsubasa 服务、配置与密钥?" || return 0
-            _ts_remove_files && _ok "已移除 Tsubasa" ;;
+            _ts_unpublish && _ts_sub_disable && _ts_remove_files && _ok "已移除 Tsubasa" ;;
         *) return 1 ;;
     esac
 }
@@ -13573,7 +13830,7 @@ tsubasa_menu() {
     local choice action
     while true; do
         _header
-        _info "Tsubasa v$TS_VER · 独立服务 · 不加入通用订阅或备份"
+        _info "Tsubasa v$TS_VER · 独立服务 · 订阅仅适用于 Yamabiko 网关"
         _item 1 "检测架构、资源和网关权限"
         _item 2 "安装 Tsubasa（Yamabiko 网关 / 单 UDP 转发）"
         _item 3 "查看客户端配置"
@@ -13583,12 +13840,19 @@ tsubasa_menu() {
         _item 7 "重启"
         _item 8 "查看日志"
         _item 9 "卸载 Tsubasa"
+        _item 10 "生成 Yamabiko 文件并将本机 SOCKS5 加入 Clash 手动组"
+        _item 11 "开启或查看 Yamabiko 专用 HTTPS 订阅（含密钥）"
+        _item 12 "撤销 Yamabiko 订阅链接"
+        _item 13 "从 Clash 移除本机入口"
+        _item 14 "仅导出本地 Yamabiko 文件"
         _item 0 "返回"
         read -rp "  请选择: " choice || return 0
         case "$choice" in
             1) action=check ;; 2) action=install ;; 3) action=client ;;
             4) action=status ;; 5) action=start ;; 6) action=stop ;;
             7) action=restart ;; 8) action=logs ;; 9) action=remove ;;
+            10) action=sub ;; 11) action=publish ;; 12) action=unpublish ;; 13) action=sub-off ;;
+            14) action=export ;;
             0) return 0 ;; *) _err "无效选择"; continue ;;
         esac
         _ts_action "$action" || _warn "未完成操作，可查看日志进一步确认"
@@ -15763,6 +16027,7 @@ main_menu() {
             _item "14" "备份 / 恢复配置 ${D}(重装系统迁移)${NC}"
         else
             _item "1" "安装协议"
+            if _ts_gateway_profile || [[ -f "$CFG/sub.info" ]]; then _item "6" "订阅服务管理"; fi
             echo -e "  ${D}───────────────────────────────────────────${NC}" >&2
             _item "9" "网络调优 ${D}(BBR3 / 内核参数 / 双栈 / NAT)${NC}"
             _item "11" "检查脚本更新"
@@ -15788,7 +16053,9 @@ main_menu() {
             3)  [[ -n "$installed" ]] && { uninstall_specific_protocol; skip=true; } || _err "无效选择" ;;
             4)  [[ -n "$installed" ]] && { manage_users; skip=true; } || _err "无效选择" ;;
             5)  [[ -n "$installed" ]] && { show_all_protocols_info; skip=true; } || _err "无效选择" ;;
-            6)  [[ -n "$installed" ]] && { manage_subscription; skip=true; } || _err "无效选择" ;;
+            6)  if [[ -n "$installed" || -f "$CFG/sub.info" ]] || _ts_gateway_profile; then
+                    manage_subscription; skip=true
+                else _err "无效选择"; fi ;;
             7)  [[ -n "$installed" ]] && { manage_protocol_services; skip=true; } || _err "无效选择" ;;
             8)  [[ -n "$installed" ]] && { manage_routing; skip=true; } || _err "无效选择" ;;
             9)  network_tuning_menu; skip=true ;;
@@ -15882,8 +16149,9 @@ case "${1:-}" in
         check_root
         case "${2:-menu}" in
             menu) tsubasa_menu ;;
-            check|status) _ts_action "$2" ;;
-            *) _err "用法: $0 --tsubasa [check|status]"; exit 1 ;;
+            check|status|export|sub-off|publish|unpublish) _ts_action "$2" ;;
+            sub) _ts_action sub "${3:-}" ;;
+            *) _err "用法: $0 --tsubasa [check|status|export|sub [本机端口]|sub-off|publish|unpublish]"; exit 1 ;;
         esac
         exit $? ;;
     --realm-restart)
@@ -15920,6 +16188,11 @@ case "${1:-}" in
   --firewall-status 审计脚本写入了哪些防火墙规则
   --cert-fix        重新识别现有证书并补齐自动续期链路（恢复备份后用）
   --tsubasa [check|status]  进入 Tsubasa 菜单、检查网关条件或查看状态
+  --tsubasa export          仅生成本地 Yamabiko 文件，不改变 Clash 和发布设置
+  --tsubasa sub [本机端口]  导出 Yamabiko 文件，合并本机 SOCKS5 到 Clash（默认 17891）
+  --tsubasa sub-off         从 Clash 移除本机 SOCKS5
+  --tsubasa publish         开启或查看专用 Yamabiko HTTPS 订阅
+  --tsubasa unpublish       撤销专用 Yamabiko 链接
   --realm-restart   重启 Realm 服务（供定时任务调用）
   --backup [路径]   导出配置备份（含协议、用户、证书及 Realm 配置），重装前使用
   --restore <文件> [--only p1,p2]

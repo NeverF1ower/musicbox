@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.1 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.2 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -39,6 +39,11 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.2
+#    • Sing-box 默认拒绝访问内网 / 本机 / 云元数据地址（分流管理 11 可关闭），共享节点更安全
+#    • Xray 入站开启 rejectUnknownSni：SNI 不匹配证书的探测在 TLS 握手阶段即被拒绝
+#      （VLESS Encryption 不能与 fallbacks 同时使用，无法改用回落伪装站）
 #
 #  v0.3.1 review1
 #    • 统一用户有效期和禁用状态，兜底分流后置，规则集下载失败时保留缓存
@@ -84,7 +89,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.1"
+readonly VERSION="0.3.2"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
@@ -1318,6 +1323,9 @@ db_get_warp_mode() { local m; m=$(_db_q '.routing.warp_mode // "disabled"'); ech
 db_set_warp_mode() { _db_apply --arg m "$1" '.routing.warp_mode = $m'; }
 db_get_direct_ip_version() { local v; v=$(_db_q '.routing.direct_ip_version // "as_is"'); echo "${v:-as_is}"; }
 db_set_direct_ip_version() { _db_apply --arg v "$1" '.routing.direct_ip_version = $v'; }
+# 内网访问保护：默认开启，只有显式设为 false 才关闭（jq 的 // 会把 false 当缺省，不能用）
+db_get_block_private() { _db_q 'if .routing.block_private == false then "false" else "true" end'; }
+db_set_block_private() { _db_apply --argjson v "$1" '.routing.block_private = $v'; }
 
 #───────────────────────────────────────────────────────────────────────────────
 # 旧版数据库迁移 (Xray 时代 -> Sing-box 统一)
@@ -5918,6 +5926,15 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
     rules=$(jq -nc --argjson a "$rules" --argjson p "$port_rules" --argjson g "$global_rules" \
         '$a[0:1] + $p + $a[1:] + $g')
     if _xr_shared; then _xr_sb_policies || return 1; fi
+    # 内网访问保护：紧跟 sniff，优先于所有出口规则（含专用端口和 Xray 共享入口）。
+    # 拒绝目标为私有 / 本机 / 链路本地（含云元数据 169.254.169.254）地址的连接，
+    # 防止共享节点的用户借道访问 VPS 本机或内网服务。Xray 直连出口自带同等默认策略。
+    # ip_is_private 只能判断 IP 字面量，本机常见域名另列。
+    if [[ "$(db_get_block_private)" == true ]]; then
+        rules=$(jq -nc --argjson a "$rules" '$a[0:1] + [
+            {ip_is_private:true, action:"reject"},
+            {domain_suffix:["localhost","local","lan","internal","home.arpa"], action:"reject"}] + $a[1:]') || return 1
+    fi
 
     # rule_set 定义
     local tags tg
@@ -6713,7 +6730,7 @@ _xr_render() {
                 .users[] | select(mbactive)
                 | {id:.secret,flow:"xtls-rprx-vision"} + (if $b==null then {} else {email:mbid($i.port)} end)]},
             streamSettings:({network:(if $http then "xhttp" else "tcp" end),
-                security:"tls",tlsSettings:{minVersion:"1.2",
+                security:"tls",tlsSettings:{minVersion:"1.2",rejectUnknownSni:true,
                   certificates:[{certificateFile:($ssl+"/server.crt"),keyFile:($ssl+"/server.key"),oneTimeLoading:false}]}}
                 + (if $http then {xhttpSettings:{path:.path,host:.sni,mode:"auto"}} else {} end))}
         ] | verify(length>0 and ((map(.port)|unique|length)==length); "Xray 端口为空或重复")
@@ -10120,6 +10137,30 @@ manage_port_outbounds() {
 #═══════════════════════════════════════════════════════════════════════════════
 # 分流管理主菜单
 #═══════════════════════════════════════════════════════════════════════════════
+toggle_block_private() {
+    local cur; cur=$(db_get_block_private)
+    _header
+    echo -e "  ${W}内网访问保护${NC}  当前: $([[ "$cur" == true ]] && echo "${G}开启${NC}" || echo "${Y}关闭${NC}")" >&2
+    _line
+    echo -e "  开启时拒绝通过节点访问私有 / 本机 / 链路本地地址（含云元数据 169.254.169.254）" >&2
+    echo -e "  以及 localhost、*.local、*.lan、*.internal 等本机域名。多人共享节点建议保持开启。" >&2
+    echo -e "  ${D}需要经节点访问家里或公司内网（如 EasyTier / Tailscale 网段）时才关闭${NC}" >&2
+    _line
+    if [[ "$cur" == true ]]; then
+        _ask_yes "关闭内网访问保护?" || return 0
+        db_set_block_private false || return 1
+    else
+        _ask_yes "开启内网访问保护?" || return 0
+        db_set_block_private true || return 1
+    fi
+    if reload_config; then
+        _ok "内网访问保护已$([[ "$(db_get_block_private)" == true ]] && echo 开启 || echo 关闭)"
+    else
+        db_set_block_private "$cur"
+        _err "应用失败，已恢复原设置"; return 1
+    fi
+}
+
 manage_routing() {
     while true; do
         _header
@@ -10136,11 +10177,13 @@ manage_routing() {
         _item "8" "查看当前配置"
         _item "9" "专用出口端口 ${D}(新建端口，全部流量走指定节点)${NC}"
         _item "10" "Xray 共享分流 / 指定端口出口"
+        _item "11" "内网访问保护 ${D}(当前: $([[ "$(db_get_block_private)" == true ]] && echo 开启 || echo 关闭))${NC}"
         _item "0" "返回"
         _line
         local ch; read -rp "  请选择: " ch
         case "$ch" in
             10) _xr_route_menu; _pause ;;
+            11) toggle_block_private; _pause ;;
             9) manage_port_outbounds ;;
             1) manage_chain_proxy ;;
             2) configure_routing_rules ;;

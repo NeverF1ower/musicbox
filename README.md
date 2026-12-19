@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.1`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.2`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -232,6 +232,8 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 - 使用 WARP 作为指定流量或默认出口。
 - 设置端口访问限制并审计脚本写入的防火墙规则。
 - 使用 Realm 建立中转机到落地机的 TCP/UDP 端口转发。
+- 内网访问保护（`v0.3.2` 起默认开启，「分流管理 → 11」可关闭）：拒绝经节点访问私有、本机、链路本地地址（含云元数据 `169.254.169.254`）以及 `localhost`、`*.local`、`*.lan`、`*.internal` 等本机域名，防止共享节点的用户借道访问 VPS 内部服务；Xray 直连出口自带同等默认策略。需要经节点访问家里或公司内网（EasyTier / Tailscale 网段等）时再关闭。
+- Xray 入站启用 `rejectUnknownSni`：SNI 与证书不符（含不带 SNI）的探测在 TLS 握手阶段即被拒绝。VLESS Encryption 不能与 `fallbacks` 同时使用，因此 TCP-ENC 无法配置回落伪装站。
 - 分流规则选择“仅 IPv4 / 仅 IPv6”时，域名与 geosite 规则只决定出站的解析策略，不再附加 `ip_version` 匹配条件（sing-box 对域名目标不匹配 `ip_version`，v0.1.x 中这类规则实际从未命中）。
 
 ### Tsubasa 隧道

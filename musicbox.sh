@@ -7423,9 +7423,9 @@ show_single_protocol_info() {
 
     _line
     local sni; sni=$(echo "$cfg" | jq -r '.sni // empty')
-    elif [[ "$core" == xray_core && -n "$sni" ]] && ! _cert_real_for "$sni"; then
+    if [[ "$core" == xray_core && -n "$sni" ]] && ! _cert_real_for "$sni"; then
         _warn "请修复 Xray 域名证书，客户端保持严格验证"
-    if [[ -n "$sni" ]] && ! _cert_real_for "$sni" && [[ "$proto" != "vless-reality" ]]; then
+    elif [[ -n "$sni" ]] && ! _cert_real_for "$sni" && [[ "$proto" != "vless-reality" ]]; then
         echo -e "  ${Y}⚠ 当前使用自签证书，客户端需开启「跳过证书验证 / allowInsecure」${NC}" >&2
     fi
     [[ "$hop" == "1" ]] && echo -e "  ${Y}⚠ 端口跳跃已启用，客户端端口可填 $(echo "$cfg" | jq -r '.hop_start')-$(echo "$cfg" | jq -r '.hop_end')${NC}" >&2

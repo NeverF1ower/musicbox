@@ -68,3 +68,46 @@ jobs:
           bash tests/test_singbox_compat.sh
           bash tests/test_singbox_matrix.sh
           SB_TEST_BIN="$SONGBOX_TEST_SB_BIN" bash tests/test_xray_031.sh
+
+  xray-loopback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare isolated binaries and verify upstream release digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mb-tools"
+          cd "$RUNNER_TEMP/mb-tools"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq openssl unzip python3-yaml
+          # Extract the nginx package without installing or starting a system service.
+          apt-get download nginx
+          dpkg-deb -x nginx_*.deb nginx-root
+          nginx-root/usr/sbin/nginx -v
+          curl -fsSL --retry 3 -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
+          curl -fsSL --retry 3 -o mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-v1.19.35.gz"
+          curl -fsSL --retry 3 -o sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-amd64.tar.gz"
+          sha256sum --check <<'SUMS'
+          b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray.zip
+          1230ba33f77f9da3a79583a4ebaacf12c4fb61884a4e9f178e96ced3f685f72a  mihomo.gz
+          6e8f1df4be5a483351e55a2e6ab24e21b7a2c804d2d787a7899c7a969ee9f9b7  sing-box.tar.gz
+          SUMS
+          unzip -q xray.zip xray
+          gzip -dc mihomo.gz >mihomo
+          tar -xzf sing-box.tar.gz --strip-components=1 'sing-box-1.14.8-linux-amd64/sing-box'
+          chmod +x xray mihomo sing-box
+          ./xray version
+          ./mihomo -v
+          ./sing-box version
+      - name: Check generated Xray JSON and Mihomo subscription
+        env:
+          XRAY_TEST_BIN: ${{ runner.temp }}/mb-tools/xray
+          MIHOMO_TEST_BIN: ${{ runner.temp }}/mb-tools/mihomo
+          SB_TEST_BIN: ${{ runner.temp }}/mb-tools/sing-box
+        run: |
+          bash tests/test_xray_dual.sh
+          bash tests/test_xray_031.sh

@@ -39,6 +39,8 @@ jobs:
           bash tests/test_nat_limits.sh
           bash tests/test_system_tools.sh
           bash tests/test_singbox_upgrade.sh
+          bash tests/test_xray_dual.sh
+          bash tests/test_xray_031.sh
 
   singbox-config-compat:
     runs-on: ubuntu-latest
@@ -65,3 +67,4 @@ jobs:
         run: |
           bash tests/test_singbox_compat.sh
           bash tests/test_singbox_matrix.sh
+          SB_TEST_BIN="$SONGBOX_TEST_SB_BIN" bash tests/test_xray_031.sh

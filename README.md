@@ -1,8 +1,8 @@
 # musicbox
 
-**当前脚本版本 `v0.2.3`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.0`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
-musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
+musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
 | 想做什么 | 入口 |
 | --- | --- |
@@ -16,7 +16,7 @@ musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。�
 ## 项目特点
 
 - 多协议共存：一次选择多个协议，按输入顺序完成安装。
-- Sing-box 集中管理常用协议，Snell、Realm 与 Tsubasa 分别运行独立服务。
+- Sing-box 管理常用协议，Xray-core 按需安装，Snell、Realm 与 Tsubasa 分别运行独立服务。
 - 多实例与多用户：管理端口、凭据、启停状态、到期时间和用户出口。
 - 证书管理：支持 ACME 申请、DNS API、续期、自签证书和现有证书接管。
 - 客户端输出：生成分享链接、终端二维码以及 Clash/Mihomo、Surge、V2Ray 通用订阅。
@@ -36,6 +36,7 @@ flowchart LR
     A["交互式脚本 musicbox.sh"] --> B["状态数据库 db.json"]
     A --> K["Realm 配置"] --> L["Realm 服务"]
     A --> M["Tsubasa 配置"] --> N["Tsubasa 服务"]
+    B --> X["Xray 配置"] --> Y["vless-mb-xray 服务"]
     B --> C["生成 Sing-box 配置"]
     B --> D["生成 Snell / ShadowTLS 服务"]
     B --> E["生成订阅与分享链接"]
@@ -46,7 +47,7 @@ flowchart LR
     E --> J["Nginx 订阅服务"]
 ```
 
-Sing-box 和 Snell 使用 `/etc/vless-reality/db.json` 管理配置。菜单中的安装、用户、路由等操作先更新数据库，再生成 Sing-box、Snell、Nginx、iptables 和服务管理器所需的配置。Sing-box 配置生成失败时，脚本会尽量保留原配置，避免错误配置直接替换正在运行的版本。
+Sing-box、Xray 和 Snell 使用 `/etc/vless-reality/db.json` 管理配置。菜单中的安装、用户、路由等操作先更新数据库，再生成 Sing-box、Snell、Nginx、iptables 和服务管理器所需的配置。Sing-box 配置生成失败时，脚本会尽量保留原配置，避免错误配置直接替换正在运行的版本。
 
 Debian、Ubuntu、CentOS 使用 systemd 管理服务，Alpine 使用 OpenRC。配置数据库带锁更新，代理凭据、证书私钥、订阅信息和备份文件会使用私有文件权限保存。
 
@@ -54,7 +55,8 @@ Debian、Ubuntu、CentOS 使用 systemd 管理服务，Alpine 使用 OpenRC。�
 
 | 类型 | 协议 |
 | --- | --- |
-| VLESS | REALITY、Vision、WebSocket + TLS、WebSocket 无 TLS（适合配合 CF Tunnel） |
+| VLESS（Xray） | ENC + XHTTP + TLS + Vision（直连或 CDN），ENC + TCP + TLS + Vision |
+| VLESS（Sing-box） | REALITY、Vision、WebSocket + TLS、WebSocket 无 TLS（适合配合 CF Tunnel） |
 | VMess | VMess + WebSocket + TLS |
 | Trojan | Trojan、Trojan + WebSocket + TLS |
 | QUIC/UDP | Hysteria2、TUIC v5 |
@@ -64,6 +66,48 @@ Debian、Ubuntu、CentOS 使用 systemd 管理服务，Alpine 使用 OpenRC。�
 | 独立隧道 | [Tsubasa](#tsubasa-隧道) 网关或本机单端口 UDP 转发 |
 
 传统 Shadowsocks 与 Snell 使用单用户配置。Tsubasa 模块每台 VPS 管理一个实例，网关模式供单个客户端使用。
+
+## Xray 独立服务
+
+原来的安装选项 1–18 保持原编号。需要新协议时，在主菜单选 1，再选以下一项。仅升级脚本不会安装 Xray，也不会迁移现有 REALITY 节点。
+
+| 协议安装选项 | 用途 | 默认设置 |
+| --- | --- | --- |
+| 19 | VLESS + ENC + XHTTP + TLS + Vision | 直连，客户端 auto |
+| 20 | 同上，经 CDN 接入 | 客户端 packet-up，使用 CDN 域名 |
+| 21 | VLESS + ENC + TCP + TLS + Vision | 直连，不带 XHTTP 字段 |
+
+建议先执行 `mb --backup` 并妥善保管离线备份。在新端口测试 19，保留原节点直到新订阅在各客户端连通。原有 Sing-box 分流、WARP 和链式出口继续用于 Sing-box。新 Xray 入站使用独立直连出口，不自动继承这些规则。若业务要求必须经过指定出口，请先保留原方案。新协议首版使用 H2，不提供独立的 H3、上下行分离和 XMUX 自定义向导。
+
+### 域名、证书和端口
+
+- 复用或申请覆盖实际 SNI 的可信证书。所有本机托管 TLS 协议共用一套证书文件，替换前请核对全部域名。建议用 SAN 或通配符覆盖已有节点。客户端始终开启证书校验。
+- Xray 监听端口应与 Sing-box、Realm 及其他服务错开。公网端口用于订阅，NAT 映射需要由主机商或网关提供。20 需要自行配置 CDN 的 DNS、严格 HTTPS 回源和不缓存规则，确认公网端口及源站端口均受支持。
+- 共用现有 Nginx 站点时，选择本机独立回环端口和对外 HTTPS 端口。执行 `mb --xray nginx` 查看生成的片段，只将对应域名的 location 加入已有的 HTTPS server。核对证书信任库与 Host，先运行 `nginx -t` 再重载。更换路径、端口、域名或卸载后同步更新站点。不会自动改写用户站点。
+- Xray 独立运行于 `vless-mb-xray`，二进制在 `/usr/local/bin/musicbox-xray`。首次安装固定 [v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)，下载时核对 SHA-256。主动升级依赖 GitHub 官方 release 元数据提供校验摘要。所有 Xray 实例共用该服务，Xray 重启期间其已有连接会断开。
+- `xray vlessenc` 生成一组配对参数，默认选用第一组 X25519 认证。服务端 decryption 只保存在私有配置中。每端口使用独立密钥，新端口沿用同协议已有用户。重新配置已有实例保留密钥。用户和证书备份包含敏感信息，请勿提交到 GitHub。
+
+### 客户端与检查
+
+OpenClash 使用支持 VLESS Encryption、XHTTP 和 Vision 的 Mihomo 内核，建议以 v1.19.35 测试。Surge iOS 6.0+、Mac 6.12+ 使用 `/surge-vless`，旧版使用 `/surge`。V2Ray 分享链接仅适用于支持对应组合的内核。使用原有订阅地址刷新即可。
+
+```bash
+mb --xray status
+mb --xray check
+mb --xray logs
+```
+
+主菜单 2 → 6 或 7 → x 可单独管理 Xray。CPU 独立限额受主机 cgroup 能力限制，systemd 上同时受已有共享限额约束。配额沿用原脚本的记录功能。订阅中的节点名带本机端口，以免多端口重名。
+
+发布前可在仓库根目录执行。测试使用临时目录，不启动系统服务。指定实际内核路径可额外执行离线配置检查。
+
+```bash
+bash -n musicbox.sh
+bash tests/test_xray_dual.sh
+bash tests/test_surge_vless.sh
+bash tests/test_subscription_sync.sh
+XRAY_TEST_BIN=/usr/local/bin/musicbox-xray MIHOMO_TEST_BIN=/usr/local/bin/mihomo bash tests/test_xray_dual.sh
+```
 
 ## 系统要求
 
@@ -145,7 +189,7 @@ vless
 
 - Clash / Mihomo YAML
 - Surge 配置（兼容版 `/surge`：不含 VLESS，适用于全部 Surge 版本）
-- Surge 配置（VLESS 版 `/surge-vless`：含 VLESS-REALITY / Vision / WS，需 Surge iOS 6.0+ / Mac 6.12+）
+- Surge 配置（VLESS 版 `/surge-vless`：含 VLESS-REALITY / Vision / WS / XHTTP / ENC，需 Surge iOS 6.0+ / Mac 6.12+）
 - V2Ray / 通用 Base64 订阅
 - 单节点分享链接与终端二维码
 
@@ -345,7 +389,11 @@ tc qdisc show
 | --- | --- |
 | `vless --check-expire` | 检查并禁用过期用户 |
 | `vless --sync-ruleset` | 更新 geosite/geoip 规则集并重载配置 |
-| `vless --regen-config` | 重新生成 Sing-box 配置并重启服务 |
+| `vless --regen-config` | 重建并重启已安装的 Sing-box 和 Xray |
+| `mb --xray status/check/start/stop/restart/logs/nginx` | 选择其中一个子命令 |
+| `mb --xray update [版本]` | 更新 Xray 内核 |
+| `mb --xray cpu N` | 独立 CPU 百分比，0 移除独立限额 |
+| `mb --xray purge` | 在卸载全部 Xray 节点后清理专用二进制 |
 | `vless --show-traffic` | 显示端口级流量统计 |
 | `vless --cert-check` | 检查证书并在剩余不足 20 天时续期 |
 | `vless --cert-status` | 显示证书状态和协议 SNI |
@@ -400,6 +448,7 @@ SONGBOX_RESTORE_SHA256='<64位哈希>' vless --restore /root/musicbox-backup.tar
 | 路径 | 用途 |
 | --- | --- |
 | `/etc/vless-reality/db.json` | 核心状态数据库，包含协议、实例、用户和路由参数 |
+| `/etc/vless-reality/xray-core.json` | 按数据库 xray_core 字段生成的 Xray 配置 |
 | `/etc/vless-reality/singbox.json` | 生成的 Sing-box 运行配置 |
 | `/etc/vless-reality/certs/` | 证书和私钥 |
 | `/etc/vless-reality/ruleset/` | geosite/geoip 规则集缓存 |
@@ -445,6 +494,12 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务。
+
+### v0.3.0
+
+- 双内核管理，增加 XHTTP、CDN 和 TCP 三种 ENC + Vision 安装选项。
+- 新增 OpenClash、Surge 与 VLESS URI 输出，保留旧版 Surge 订阅。
+- 独立数据库字段、配置校验、按协议恢复和内核更新回滚。
 
 ### v0.2.3
 

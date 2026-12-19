@@ -9,10 +9,11 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.2.3 [Sing-box + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.0 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
+#    • Xray-core 独立服务: VLESS Encryption + Vision (XHTTP / TCP + TLS)
 #    • Tsubasa 独立服务: Yamabiko 网关 / 本地单 UDP 转发（菜单 18）
 #    • Snell 独立进程: 闭源协议，保留独立二进制 + 可选 ShadowTLS 前置
 #
@@ -37,7 +38,11 @@ fi
 #
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
-#    /surge-vless  含 VLESS（REALITY / Vision / WS），需 Surge iOS 6.0+ / Mac 6.12+
+#    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.0:
+#    • 安装选项 19–21，按需安装 Xray，独立管理和失败回滚
+#    • 统一订阅、证书、用户、备份和恢复，旧 .xray 只用于迁移
 #
 #  v0.2.3:
 #    • 网关生成 Yamabiko 节点订阅与本机 SOCKS5 配置，可选并入 Clash 手动组
@@ -71,10 +76,10 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.2.3"
+readonly VERSION="0.3.0"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
-readonly CUSTOM_BUILD="backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
+readonly CUSTOM_BUILD="xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
 
 #───────────────────────────────────────────────────────────────────────────────
 # 脚本更新地址（保留 VLESS_* 环境变量，兼容已安装的旧版本）
@@ -97,6 +102,10 @@ readonly DB_LOCK_FILE="$CFG/.db.lock"
 readonly SB_CONFIG="$CFG/singbox.json"
 readonly SB_BIN="${SONGBOX_SB_BIN:-/usr/local/bin/sing-box}"
 readonly SB_SVC="vless-singbox"
+readonly XR_SVC="vless-mb-xray"
+readonly XR_BIN="${MUSICBOX_XR_BIN:-/usr/local/bin/musicbox-xray}"
+readonly XR_CONFIG="$CFG/xray-core.json"
+readonly XR_RELEASE="26.11.9"
 readonly SB_CPU_CONF="${SONGBOX_TEST_OPENRC_CONF_DIR:-/etc/conf.d}/$SB_SVC"
 readonly UDP_LIMIT_SVC="songbox-udp-limit"
 readonly UDP_LIMIT_UNIT="${SONGBOX_TEST_UDP_LIMIT_UNIT:-/etc/init.d/$UDP_LIMIT_SVC}"
@@ -136,8 +145,9 @@ readonly SUB_FILES="base64 clash.yaml surge.conf surge-vless.conf"
 # 协议归属
 readonly SINGBOX_PROTOCOLS="vless-reality vless-vision vless-ws vless-ws-notls vmess-ws trojan trojan-ws hy2 tuic anytls ss2022 ss-legacy socks naive ss2022-shadowtls"
 readonly SNELL_PROTOCOLS="snell snell-v5 snell-v6 snell-shadowtls snell-v5-shadowtls"
+readonly XR_PROTOCOLS="vless-xhttp-enc vless-xhttp-cdn vless-tcp-enc"
 # 支持多用户的协议
-readonly MULTIUSER_PROTOCOLS="vless-reality vless-vision vless-ws vless-ws-notls vmess-ws trojan trojan-ws hy2 tuic anytls ss2022 ss2022-shadowtls socks naive"
+readonly MULTIUSER_PROTOCOLS="vless-reality vless-vision vless-ws vless-ws-notls vmess-ws trojan trojan-ws hy2 tuic anytls ss2022 ss2022-shadowtls socks naive $XR_PROTOCOLS"
 
 R='\e[31m'; G='\e[32m'; Y='\e[33m'; C='\e[36m'; M='\e[35m'; W='\e[97m'; D='\e[2m'; NC='\e[0m'
 set -o pipefail
@@ -177,7 +187,7 @@ _pause() { echo "" >&2; read -rp "  按回车继续..." _; }
 _header() {
     clear; echo "" >&2
     _dline
-    echo -e "      ${W}${SCRIPT_NAME}${NC}  ${C}v${VERSION}${NC} ${Y}[Sing-box + Realm + Tsubasa]${NC}" >&2
+    echo -e "      ${W}${SCRIPT_NAME}${NC}  ${C}v${VERSION}${NC} ${Y}[Sing-box + Xray + Realm + Tsubasa]${NC}" >&2
     echo -e "      ${D}作者: ${AUTHOR}   快捷命令: mb / vless${NC}" >&2
     [[ -n "$REPO_URL" ]] && echo -e "      ${D}${REPO_URL}${NC}" >&2
     _dline
@@ -218,6 +228,7 @@ if ! check_cmd yum && check_cmd dnf; then yum() { dnf "$@"; }; fi
 
 declare -A SVC_PROC=(
     [vless-singbox]="sing-box"
+    [vless-mb-xray]="musicbox-xray"
     [vless-snell]="snell-server"
     [vless-snell-v5]="snell-server-v5"
     [vless-snell-v6]="snell-server-v6"
@@ -491,6 +502,7 @@ _flag_emoji() {
 # 协议在节点名里的简称
 declare -rA PROTO_SHORT=(
     [vless-reality]="Reality" [vless-vision]="Vision" [vless-ws]="VLESS-WS"
+    [vless-xhttp-enc]="XHTTP-ENC" [vless-xhttp-cdn]="XHTTP-CDN" [vless-tcp-enc]="TCP-ENC"
     [vless-ws-notls]="VLESS-CDN" [vmess-ws]="VMess" [trojan]="Trojan"
     [trojan-ws]="Trojan-WS" [hy2]="Hysteria2" [tuic]="TUIC" [anytls]="AnyTLS"
     [ss2022]="SS2022" [ss-legacy]="SS" [socks]="SOCKS5" [naive]="Naive"
@@ -529,6 +541,9 @@ _node_label() {
         [[ "${ni:-1}" -le 1 ]] && user=""
     fi
     label="${name}-$(proto_short "$proto")"
+    if [[ " $XR_PROTOCOLS " == *" $proto "* && -n "${4:-}" ]]; then
+        label+="-$(jq -r '.port' <<<"$4")"
+    fi
     [[ -n "$user" && "$user" != "default" ]] && label="${label}-${user}"
     [[ -n "$flag" ]] && label="${flag} ${label}"
     [[ -z "$flag" && -n "$cc" && "$cc" != "XX" ]] && label="${cc} ${label}"
@@ -770,7 +785,7 @@ init_db() {
     fi
     local tmp; tmp=$(mktemp "${DB_FILE}.init.XXXXXX") || { _db_lock_release; return 1; }
     if jq -n --arg v "$VERSION" --arg t "$(_now_iso)" \
-        '{version:$v,singbox:{},snell:{},chain_proxy:{nodes:[]},balancer_groups:[],
+        '{version:$v,singbox:{},xray_core:{},snell:{},chain_proxy:{nodes:[]},balancer_groups:[],
           routing_rules:[],ip_routing:{enabled:false,rules:[]},
           routing:{warp_mode:"disabled",direct_ip_version:"as_is"},
           meta:{created:$t,updated:$t}}' >"$tmp" 2>/dev/null; then
@@ -787,7 +802,7 @@ _db_apply() {  # _db_apply [jq args...] 'filter'
     final=$(mktemp "${DB_FILE}.f.XXXXXX") || { rm -f "$tmp"; _db_lock_release; return 1; }
     if jq "$@" "$DB_FILE" >"$tmp" 2>/dev/null &&
        jq --arg t "$(_now_iso)" '.meta.updated=$t' "$tmp" >"$final" 2>/dev/null &&
-       chmod 600 "$final" && mv "$final" "$DB_FILE"; then
+       chmod 600 "$final" && _xr_publish_db "$final"; then
         rm -f "$tmp"; _db_lock_release; return 0
     fi
     rm -f "$tmp" "$final"; _db_lock_release; return 1
@@ -801,6 +816,7 @@ _db_q() { [[ -f "$DB_FILE" ]] || return 1; jq -r "$@" "$DB_FILE" 2>/dev/null; }
 proto_core() {
     local proto_id="$1"
     [[ " $SNELL_PROTOCOLS " == *" $proto_id "* ]] && { echo "snell"; return; }
+    [[ " $XR_PROTOCOLS " == *" $proto_id "* ]] && { echo "xray_core"; return; }
     echo "singbox"
 }
 
@@ -808,6 +824,9 @@ is_multiuser_protocol() { [[ " $MULTIUSER_PROTOCOLS " == *" $1 "* ]]; }
 
 get_protocol_name() {
     case "$1" in
+        vless-xhttp-enc)     echo "VLESS-XHTTP-ENC-TLS-Vision" ;;
+        vless-xhttp-cdn)     echo "VLESS-XHTTP-ENC-TLS-Vision-CDN" ;;
+        vless-tcp-enc)       echo "VLESS-TCP-ENC-TLS-Vision" ;;
         vless-reality)       echo "VLESS-REALITY" ;;
         vless-vision)        echo "VLESS-Vision" ;;
         vless-ws)            echo "VLESS-WS-TLS" ;;
@@ -836,7 +855,7 @@ db_exists() { [[ -n "$(_db_q --arg c "$1" --arg p "$2" '.[$c][$p] // empty')" ]]
 is_protocol_installed() { db_exists "$(proto_core "$1")" "$1"; }
 
 db_list_protocols() { _db_q --arg c "$1" '.[$c] // {} | keys[]'; }
-db_all_protocols() { { db_list_protocols singbox; db_list_protocols snell; } | sed '/^$/d' | sort -u; }
+db_all_protocols() { { db_list_protocols singbox; db_list_protocols snell; db_list_protocols xray_core; } | sed '/^$/d' | sort -u; }
 get_installed_protocols() { db_all_protocols; }
 
 # 返回协议全部端口实例（每行一个紧凑 JSON）
@@ -920,12 +939,13 @@ filter_installed() {
 }
 get_singbox_protocols() { filter_installed "$SINGBOX_PROTOCOLS"; }
 get_snell_protocols()   { filter_installed "$SNELL_PROTOCOLS"; }
+get_xray_protocols() { db_list_protocols xray_core; }
 
 # 端口是否被脚本内其他协议占用（返回协议名）
 is_internal_port_occupied() {
     local check="$1" exclude_proto="${2:-}" core proto ports
     _ts_reserved "$check" && { echo Tsubasa; return 0; }
-    for core in singbox snell; do
+    for core in singbox snell xray_core; do
         for proto in $(db_list_protocols "$core"); do
             [[ "$proto" == "$exclude_proto" ]] && continue
             ports=$(db_list_ports "$core" "$proto")
@@ -952,14 +972,14 @@ db_count_users() {
 }
 db_get_user_field() {
     _db_q --arg c "$1" --arg p "$2" --arg n "$3" --arg f "$4" \
-        '[(.[$c][$p] // [])[].users[]? | select(.name == $n)][0][$f] // empty'
+        '[(.[$c][$p] // [])[].users[]? | select(.name == $n)][0][$f] | select(. != null)'
 }
 db_user_exists() { [[ -n "$(db_get_user_field "$1" "$2" "$3" name)" ]]; }
 
 db_users_stats() {  # name|secret|used|quota|enabled|routing|expire
     _db_q --arg c "$1" --arg p "$2" '
         [(.[$c][$p] // [])[].users[]?] | unique_by(.name) | .[] |
-        "\(.name)|\(.secret)|\(.used // 0)|\(.quota // 0)|\(.enabled // true)|\(.routing // "")|\(.expire_date // "")"'
+        "\(.name)|\(.secret)|\(.used // 0)|\(.quota // 0)|\(.enabled != false)|\(.routing // "")|\(.expire_date // "")"'
 }
 
 db_add_user() {  # core proto name secret quotaGB expire_date routing
@@ -1007,7 +1027,7 @@ db_user_days_left() {
 
 db_expired_users() {  # core|proto|name|expire
     local core proto name days enabled
-    for core in singbox snell; do
+    for core in singbox snell xray_core; do
         for proto in $(db_list_protocols "$core"); do
             while IFS= read -r name; do
                 [[ -z "$name" ]] && continue
@@ -1035,6 +1055,7 @@ db_chain_count()      { _db_q '(.chain_proxy.nodes // []) | length'; }
 # 进而导致链式出站生成失败、分流规则被整条跳过
 db_add_chain_node() {
     echo "$1" | jq empty 2>/dev/null || return 1
+    jq -e '.requires_xray != true' <<<"$1" >/dev/null || return 1
     _db_apply --argjson n "$1" '
         ($n.name) as $nm
         | .chain_proxy.nodes = (
@@ -2486,8 +2507,8 @@ _install_cert_files() {
     mkdir -p "$SSL_DIR"; chmod 700 "$SSL_DIR"
     local reload
     reload="chmod 600 ${SSL_DIR}/server.key; chmod 644 ${SSL_DIR}/server.crt; \
-if command -v systemctl >/dev/null 2>&1; then systemctl restart ${SB_SVC} 2>/dev/null || true; \
-elif command -v rc-service >/dev/null 2>&1; then rc-service ${SB_SVC} restart 2>/dev/null || true; fi; \
+if command -v systemctl >/dev/null 2>&1; then systemctl try-restart ${XR_SVC} 2>/dev/null || true; systemctl restart ${SB_SVC} 2>/dev/null || true; \
+elif command -v rc-service >/dev/null 2>&1; then rc-service ${XR_SVC} status >/dev/null 2>&1 && rc-service ${XR_SVC} restart >/dev/null 2>&1 || true; rc-service ${SB_SVC} restart 2>/dev/null || true; fi; \
 if command -v nginx >/dev/null 2>&1; then nginx -s reload 2>/dev/null || true; fi"
 
     "$acme" --install-cert -d "$acme_domain" "${eccflag[@]}" \
@@ -2730,7 +2751,7 @@ check_reality_dest() {
     [[ -f "$CFG/cert_domain" ]] && owns+=("$(cat "$CFG/cert_domain")")
     o=$(_meta_get acme_domain) && owns+=("$o")
     while IFS= read -r o; do [[ -n "$o" ]] && owns+=("$o"); done < <(
-        _db_q '[(.singbox // {}, .snell // {}) | .[]? | .[]? | .address // empty] | unique | .[]' 2>/dev/null)
+        _db_q '[(.singbox // {}, .snell // {}, .xray_core // {}) | .[]? | .[]? | .address // empty] | unique | .[]' 2>/dev/null)
 
     local roots=()
     for o in "${owns[@]}"; do
@@ -3271,6 +3292,7 @@ setup_cert() {
                 defsd=$(gen_sni)
                 read -rp "  自签证书的伪装域名 [${defsd}]: " sd; sd="${sd:-$defsd}"
                 _is_valid_dns_name "$sd" || { _err "域名无效"; continue; }
+                if _xr_has; then _err "现有 Xray 节点需要受信证书，请复用或导入对应证书"; continue; fi
                 gen_self_cert "$sd" || continue
                 CERT_DOMAIN="$sd"; CERT_MODE="self"
                 _warn "客户端必须勾选「跳过证书验证 / insecure / allowInsecure」"
@@ -5279,6 +5301,10 @@ gen_sb_chain_outbound() {
                  + (if $net == "ws" then {transport:{type:"ws", path:$path} +
                       (if $host != "" then {headers:{Host:$host}} else {} end)} else {} end)') ;;
         vless)
+            if jq -e '.requires_xray==true or .network=="xhttp" or .network=="splithttp" or
+                ((.encryption // "")!="" and .encryption!="none")' <<<"$node" >/dev/null; then
+                _err "Sing-box 链式出站不支持 XHTTP/ENC，未降级为普通 TCP"; return 1
+            fi
             local security flow
             security=$(echo "$node" | jq -r '.security // "none"')
             flow=$(echo "$node" | jq -r '.flow // empty')
@@ -5847,6 +5873,490 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
     return 0
 }
 #═══════════════════════════════════════════════════════════════════════════════
+
+# Xray-core 按需安装，独立二进制和服务。旧键 .xray 仅用于迁移。
+_xr_has() { jq -e '(.xray_core // {}) | length > 0' "${1:-$DB_FILE}" >/dev/null 2>&1; }
+_xr_version() { [[ -x "$1" ]] && "$1" version 2>/dev/null | awk '/^Xray / && !v {v=$2} END {if(v)print v;else exit 1}'; }
+_xr_arch() {
+    case "${1:-$(uname -m)}" in
+        x86_64|amd64) echo 64 ;; i?86) echo 32 ;;
+        aarch64|arm64) echo arm64-v8a ;; armv7*) echo arm32-v7a ;;
+        armv6*) echo arm32-v6 ;; armv5*) echo arm32-v5 ;;
+        riscv64|s390x|ppc64|ppc64le|loong64) uname -m ;;
+        loongarch64) echo loong64 ;;
+        *) _err "当前 CPU 架构没有匹配的 Xray 构建"; return 1 ;;
+    esac
+}
+
+_xr_digest() {
+    case "$1" in
+        32) echo 225343a01db48e23c1d3091e7fa45971b0d12c20943927846a4a87da374e384d ;;
+        64) echo b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82 ;;
+        arm32-v5) echo b6c0ace0208f57a7dfbdd5320566ec92b84d276bdc0d911a239bbc3433e84612 ;;
+        arm32-v6) echo 955be2b84854ba566b2afc6c20186967e5a0ce7b2078e0f4e9a99e3aac662f38 ;;
+        arm32-v7a) echo 19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3 ;;
+        arm64-v8a) echo 64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be ;;
+        loong64) echo 00b1f594b2199df13e55a4e5fda1b468353c0c2d3efbe18ea3b08de29611586b ;;
+        mips32) echo 4ceb213ad7cd8c1fc9250bb886e730665cddb9dfe891291b09231a204f8ba6ef ;;
+        mips32le) echo 793dc40029283eb9ccead188b05abf0d34b64aab16ad1f6eadd204963a54837b ;;
+        mips64) echo 5dfa670184e3174e9d1a585116c2abff9049992dec5dfd763b067a53030153ed ;;
+        mips64le) echo bc84f436a76c429e5bab46ef0c2338ee67d049ec5f9b7676611ead2bc0276f77 ;;
+        ppc64) echo bc54aa3b0d6e6946fd64eb61cf2889d3c8854cbf125f937a4e05baef7a340fa4 ;;
+        ppc64le) echo 3a4a7b48c75445eda394e31d1ce329ec88f9b157871a4fb1ea9b16443f372e20 ;;
+        riscv64) echo 296884b8601ee95dba31e6664c6121d80e33697382a1f564f05b028e61601a84 ;;
+        s390x) echo 5657912fbd7429d8a0202dccd8815a297fe49d009216a5359af238ebb6f0db4c ;;
+        *) return 1 ;;
+    esac
+}
+
+# 首次安装固定版本与摘要。用户主动升级时从官方发布元数据读取对应资产的 SHA-256。
+_xr_download() (
+    local dst="$1" target="${2:-$XR_RELEASE}" arch asset sha release url tmp
+    arch=$(_xr_arch) || return 1
+    asset="Xray-linux-$arch.zip"
+    tmp=$(mktemp -d "$CFG/.xray-dl.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    local -a fetch=(curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 180)
+    if [[ "$target" == "$XR_RELEASE" ]]; then
+        sha=$(_xr_digest "$arch") || return 1
+    else
+        if [[ "$target" == latest ]]; then release=latest
+        elif [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then release="tags/v$target"
+        else _err "Xray 版本号无效"; return 1; fi
+        "${fetch[@]}" "https://api.github.com/repos/XTLS/Xray-core/releases/$release" -o "$tmp/release" || return 1
+        target=$(jq -er 'select(.draft==false and .prerelease==false) | .tag_name | ltrimstr("v")' "$tmp/release") || return 1
+        [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && _version_ge "$target" "$XR_RELEASE" || return 1
+        sha=$(jq -er --arg n "$asset" '.assets[] | select(.name==$n) | .digest | ltrimstr("sha256:")' "$tmp/release") || return 1
+    fi
+    [[ "$sha" =~ ^[a-f0-9]{64}$ ]] || return 1
+    url="https://github.com/XTLS/Xray-core/releases/download/v$target/$asset"
+    _info "下载 Xray-core v$target ($arch)"
+    "${fetch[@]}" "$url" -o "$tmp/core.zip" || return 1
+    [[ "$(_sha256_file "$tmp/core.zip")" == "$sha" ]] || { _err "Xray 下载校验失败"; return 1; }
+    unzip -p "$tmp/core.zip" xray >"$dst" && chmod 755 "$dst" &&
+        [[ "$(_xr_version "$dst")" == "$target" ]]
+)
+
+_xr_test() {
+    "${2:-$XR_BIN}" run -test -c "$1" >/dev/null 2>&1 && return 0
+    _err "Xray 配置校验失败。请检查证书、加密参数、端口和内核版本。"
+    return 1
+}
+
+_xr_running() { svc status "$XR_SVC" >/dev/null 2>&1; }
+_xr_healthy() {
+    local n port ok
+    for n in 1 2 3 4 5; do
+        sleep 1
+        _xr_running || continue
+        ok=1
+        while IFS= read -r port; do
+            [[ -n "$port" ]] || continue
+            ss -ltn 2>/dev/null | awk -v p="$port" '$4 ~ (":"p"$"){yes=1} END{exit !yes}' || { ok=0; break; }
+        done < <(jq -r '.inbounds[].port' "$XR_CONFIG")
+        [[ "$ok" == 1 ]] && return 0
+    done
+    return 1
+}
+
+_xr_upgrade() (
+    local tmp was=0 had=0
+    tmp=$(mktemp -d "$CFG/.xray-up.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    _xr_download "$tmp/core" "${1:-latest}" || { _err "Xray 下载或校验失败，保留原内核"; return 1; }
+    [[ ! -s "$XR_CONFIG" ]] || _xr_test "$XR_CONFIG" "$tmp/core" || return 1
+    if [[ -x "$XR_BIN" ]]; then cp -p "$XR_BIN" "$tmp/old" || return 1; had=1; fi
+    _xr_running && was=1
+    _atomic_install_file "$tmp/core" "$XR_BIN" 755 || return 1
+    if ((was)) && ! { svc restart "$XR_SVC" >/dev/null 2>&1 && _xr_healthy; }; then
+        svc stop "$XR_SVC" >/dev/null 2>&1 || :
+        if ((had)); then
+            _atomic_install_file "$tmp/old" "$XR_BIN" 755 && svc start "$XR_SVC" && _xr_healthy ||
+                _err "旧内核恢复失败，请检查服务日志"
+        else rm -f "$XR_BIN"; fi
+        _err "新版启动失败，已尝试回滚"; return 1
+    fi
+    _ok "Xray-core v$(_xr_version "$XR_BIN") 已就绪"
+)
+
+install_xray() {
+    if [[ -x "$XR_BIN" ]]; then
+        local ver; ver=$(_xr_version "$XR_BIN") && _version_ge "$ver" "$XR_RELEASE" && return 0
+        _err "已有 Xray 内核异常或过旧，请从内核版本管理更新"; return 1
+    fi
+    _xr_upgrade "$XR_RELEASE"
+}
+
+# 同一次调用输出两对密钥，取第一组配对值，避免混合两种认证方式。
+_xr_keys() {
+    local data
+    data=$("$XR_BIN" vlessenc 2>/dev/null) || return 1
+    XR_DEC=$(awk -F'"' '$2=="decryption" && !s {s=$4} END {print s}' <<<"$data")
+    XR_ENC=$(awk -F'"' '$2=="encryption" && !s {s=$4} END {print s}' <<<"$data")
+    [[ "$XR_DEC" =~ ^mlkem768x25519plus\.native\.[0-9]+s\.[a-zA-Z0-9_-]+$ &&
+       "$XR_ENC" =~ ^mlkem768x25519plus\.native\.[01]rtt\.[a-zA-Z0-9_-]+$ && "$XR_DEC" != "$XR_ENC" ]]
+}
+
+# 不回落到实例 uuid。所有用户被禁用时，保留空用户组以拒绝已撤销的凭据。
+_xr_render() {
+    local db="${1:-$DB_FILE}"
+    jq -e --arg listen "$(_listen_addr)" --arg ssl "$SSL_DIR" --arg today "$(date +%F)" '
+        def valid_port: type == "number" and floor == . and . >= 1 and . <= 65535;
+        def verify($ok; $message): if $ok then . else error($message) end;
+        [(.xray_core // {}) | to_entries[] | .key as $p
+         | verify((["vless-xhttp-enc","vless-xhttp-cdn","vless-tcp-enc"] | index($p)) != null; "未知 Xray 协议")
+         | .value[] | . as $i | ($p != "vless-tcp-enc") as $http
+         | verify((.port | valid_port) and ((.public_port // .port) | valid_port); "端口无效")
+         | verify((.sni | test("^[A-Za-z0-9][A-Za-z0-9.-]+$")) and (.address | test("^[A-Za-z0-9.:-]+$")); "域名或地址无效")
+         | verify((.decryption | test("^mlkem768x25519plus[.]native[.][0-9]+s[.][A-Za-z0-9_-]+$"))
+                 and (.encryption | test("^mlkem768x25519plus[.]native[.][01]rtt[.][A-Za-z0-9_-]+$")); "ENC 参数无效")
+         | verify((.users | type) == "array"; "缺少用户列表")
+         | verify((.nginx != true or ($http and .mode=="packet-up")) and
+                  (($http|not) or ((.path | test("^/[a-zA-Z0-9_-][a-zA-Z0-9_/-]*$")) and
+                  (["auto","packet-up","stream-up","stream-one"] | index($i.mode) != null))); "XHTTP 参数无效")
+         | {tag:($p+"-"+(.port|tostring)),listen:(if .nginx==true then "127.0.0.1" else $listen end),
+            port:.port,protocol:"vless",
+            settings:{decryption:.decryption,clients:[
+                .users[] | select(.enabled != false and ((.expire_date // "")=="" or .expire_date >= $today))
+                | {id:.secret,flow:"xtls-rprx-vision"}]},
+            streamSettings:({network:(if $http then "xhttp" else "tcp" end),
+                security:"tls",tlsSettings:{minVersion:"1.2",
+                  certificates:[{certificateFile:($ssl+"/server.crt"),keyFile:($ssl+"/server.key"),oneTimeLoading:false}]}}
+                + (if $http then {xhttpSettings:{path:.path,host:.sni,mode:"auto"}} else {} end))}
+        ] | verify(length>0 and ((map(.port)|unique|length)==length); "Xray 端口为空或重复")
+        | {log:{loglevel:"warning"},inbounds:.,outbounds:[{protocol:"freedom",tag:"direct"}]}' "$db"
+}
+
+_xr_validate() {
+    local db="$1" sni
+    verify_cert || return 1
+    openssl x509 -in "$SSL_DIR/server.crt" -checkend 0 -noout >/dev/null 2>&1 || return 1
+    while read -r sni; do
+        _is_valid_dns_name "$sni" && _cert_real_for "$sni" || { _err "Xray 需要证书覆盖实际域名 $sni"; return 1; }
+    done < <(jq -r '.xray_core[][] | .sni' "$db")
+    _xr_render "$db" >"$2" && chmod 600 "$2" && _xr_test "$2"
+}
+
+
+_xr_unit() {
+    if [[ "$DISTRO" == alpine ]]; then echo "/etc/init.d/$XR_SVC"
+    else echo "$SYSTEMD_DIR/$XR_SVC.service"; fi
+}
+
+_xr_service() {
+    if [[ "$DISTRO" == alpine ]]; then
+        _write_openrc "$XR_SVC" "Musicbox Xray" "$XR_BIN" "run -c $XR_CONFIG" "" 0 || return 1
+    else
+        _write_systemd "$XR_SVC" "Musicbox Xray" "$XR_BIN run -c $XR_CONFIG" || return 1
+    fi
+    [[ -s "$(_xr_unit)" ]] && svc enable "$XR_SVC" >/dev/null 2>&1
+}
+
+_xr_remove() {
+    if _xr_running; then svc stop "$XR_SVC" >/dev/null 2>&1 || return 1; fi
+    svc disable "$XR_SVC" >/dev/null 2>&1 || :
+    rm -f "$(_xr_unit)" "$XR_CONFIG" "$CFG/xray-nginx.inc" "$CFG/xray.paused" \
+        "$SYSTEMD_DIR/$XR_SVC.service.d/90-musicbox-slice.conf" \
+        "$SYSTEMD_DIR/$XR_SVC.service.d/91-musicbox-cpu.conf" "/etc/conf.d/$XR_SVC"
+    [[ "$DISTRO" == alpine ]] || systemctl daemon-reload >/dev/null 2>&1 || :
+    return 0
+}
+
+# 生成可审阅的 Nginx location 片段。由站点管理员决定在哪个 server 中 include。
+_xr_nginx() {
+    local port path host out ca=/etc/ssl/certs/ca-certificates.crt
+    [[ -s "$ca" ]] || ca=/etc/pki/tls/certs/ca-bundle.crt
+    out=$(mktemp "$CFG/.nginx-xr.XXXXXX") || return 1
+    while IFS='|' read -r port path host; do
+        [[ -n "$port" ]] || continue
+        _is_valid_port "$port" && _is_valid_dns_name "$host" && [[ "$path" =~ ^/[a-zA-Z0-9_/-]+$ ]] || { rm -f "$out"; return 1; }
+        cat >>"$out" <<EOF
+# $host  请在对应的 HTTPS server 内使用此段，保留路径后缀。
+location ^~ $path {
+    proxy_pass https://127.0.0.1:$port;
+    proxy_ssl_server_name on;
+    proxy_ssl_name $host;
+    proxy_ssl_trusted_certificate $ca;
+    proxy_ssl_verify on;
+    proxy_ssl_verify_depth 4;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_cache off;
+    client_max_body_size 4m;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+EOF
+    done < <(jq -r '.xray_core[][] | select(.nginx==true) | "\(.port)|\(.path)|\(.sni)"' "$1")
+    if [[ -s "$out" ]]; then
+        mv -f "$out" "$CFG/xray-nginx.inc" || return 1
+        _info "Nginx 片段在 $CFG/xray-nginx.inc，按域名加入现有 HTTPS 站点并校验。脚本不会覆盖站点。"
+    else rm -f "$out" "$CFG/xray-nginx.inc"; fi
+}
+
+# 配置先离线检查，再原子切换。修改用户时不启动原本暂停的服务。
+_xr_apply() (
+    local db="${1:-$DB_FILE}" action="${2:-reload}" dir had=0 was=0 hadunit=0
+    jq -e 'type=="object" and ((.xray_core // {})|type=="object")' "$db" >/dev/null || return 1
+    if ! _xr_has "$db"; then
+        [[ ! -f "$XR_CONFIG" && ! -f "$(_xr_unit)" ]] || _xr_remove
+        return $?
+    fi
+    install_xray || return 1
+    dir=$(mktemp -d "$CFG/.xr-apply.XXXXXX") || return 1
+    trap 'rm -rf -- "$dir"' EXIT
+    _xr_validate "$db" "$dir/next.json" || return 1
+    _xr_running && was=1
+    [[ -f "$(_xr_unit)" ]] && hadunit=1
+    if [[ -s "$XR_CONFIG" ]]; then
+        if [[ "$action" == reload ]] && cmp -s "$dir/next.json" "$XR_CONFIG"; then
+            _xr_nginx "$db"; return $?
+        fi
+        cp -p "$XR_CONFIG" "$dir/old.json" || return 1
+        had=1
+    fi
+    mv -f "$dir/next.json" "$XR_CONFIG" || return 1
+    local ok=1
+    if [[ "$action" == start || "$action" == install || "$hadunit" == 0 ]]; then
+        _xr_service || ok=0
+    fi
+    if ((ok)) && [[ "$action" == start || "$action" == install || "$was" == 1 ]]; then
+        local op=start
+        ((was)) && op=restart
+        svc "$op" "$XR_SVC" >/dev/null 2>&1 && _xr_healthy || ok=0
+    fi
+    if ((ok)); then
+        _xr_nginx "$db" || _warn "Nginx 片段写入失败"
+        if [[ "$action" == start || "$action" == install ]]; then rm -f "$CFG/xray.paused"; fi
+        _ok "Xray 配置已生效"
+        return 0
+    fi
+    svc stop "$XR_SVC" >/dev/null 2>&1 || :
+    ((hadunit)) || _xr_remove
+    if ((had)); then mv -f "$dir/old.json" "$XR_CONFIG" || return 1
+    else rm -f "$XR_CONFIG"; fi
+    if ((was)); then svc start "$XR_SVC" >/dev/null 2>&1 && _xr_healthy || _err "旧服务未能重新启动"; fi
+    _err "Xray 启动失败，已撤回新配置"; return 1
+)
+
+# 持锁期间只应用 Xray 的变更，不触碰 Sing-box。若写库失败，用旧库重建。
+_xr_publish_db() {
+    local candidate="$1" action="${XR_DB_ACTION:-reload}"
+    if ! _xr_has "$DB_FILE" && ! _xr_has "$candidate"; then mv -f "$candidate" "$DB_FILE"; return $?; fi
+    if ! jq -es 'length==2 and ((.[0].xray_core // {}) == (.[1].xray_core // {}))' \
+                  "$DB_FILE" "$candidate" >/dev/null; then
+        if [[ "$action" == install || -s "$XR_CONFIG" || -f "$(_xr_unit)" ]]; then
+            _xr_apply "$candidate" "$action" || return 1
+            if ! mv -f "$candidate" "$DB_FILE"; then
+                _xr_apply "$DB_FILE" start || _err "数据库写入失败，回滚未完成"
+                return 1
+            fi
+            return 0
+        fi
+    fi
+    mv -f "$candidate" "$DB_FILE"
+}
+
+_xr_register() {
+    local proto="$1" json="$2" replace="${3:-}" init_id="$4" XR_DB_ACTION=install
+    # 加密材料通过私有文件传入 jq，避免出现在命令行参数中。
+    local instance rc
+    instance=$(mktemp "$CFG/.xr-inst.XXXXXX") || return 1
+    printf '%s\n' "$json" >"$instance" || { rm -f "$instance"; return 1; }
+    _db_apply --slurpfile obj "$instance" --arg p "$proto" --arg old "$replace" \
+        --arg uuid "$init_id" --arg date "$(date +%F)" --arg v "$VERSION" '
+        $obj[0] as $new | (.xray_core[$p] // []) as $list
+        | (if $old=="" then $list[0] else ($list | map(select((.port|tostring)==$old)) | .[0]) end) as $prev
+        | if $old!="" and $prev==null then error("端口已变化") else . end
+        | if any([(.singbox // {},.snell // {},.xray_core // {}) | to_entries[] | .key as $k | .value[] |
+            select($k!=$p or (.port|tostring)!=$old)][]; .port==$new.port or .backend_port==$new.port or
+              ($new.nginx==true and .nginx==true and .sni==$new.sni and .path==$new.path))
+            then error("重复端口或路径") else . end
+        | ($prev.users // [{name:"default",secret:$uuid,enabled:true,used:0,quota:0,created:$date,expire_date:"",routing:""}]) as $users
+        | .xray_core[$p]=([$list[] | select((.port|tostring)!=$old)] + [$new+{users:$users}])
+        | .version=$v'
+    rc=$?
+    rm -f "$instance"
+    return "$rc"
+}
+
+_xr_install_instance() {
+    local proto="$1" replace="${2:-}" sni addr path="" mode="" port ext nginx=false def key old cfg id
+    local XR_DEC="" XR_ENC="" public
+    [[ "${INSTALL_FORCE_NEW:-0}" != 1 ]] || { _err "专用出口只支持 Sing-box"; return 1; }
+    _batch_setup_cert "$proto" true || return 2
+    sni="$CERT_DOMAIN"
+    _is_valid_dns_name "$sni" && _cert_real_for "$sni" && verify_cert || {
+        _err "请使用真实证书和对应域名，通配符需填实际子域名"; return 1; }
+    if [[ "$proto" == vless-xhttp-cdn ]]; then
+        _info "CDN 模式请先配置域名、严格 HTTPS 回源和不缓存规则。默认使用 packet-up。"
+    fi
+    if [[ "$proto" != vless-tcp-enc ]]; then
+        if _ask_yes "通过已有 Nginx 站点共用 HTTPS 端口？需手动加入 location 片段"; then
+            nginx=true
+            _info "下一步填写本机回环端口，不能与站点端口相同"
+        fi
+    fi
+    local XR_LOCAL_ONLY="$nginx"
+    port=$(_ask_port "$proto" "$replace") || return 2
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && _is_valid_port "$port" || return 1
+    def="$port"; [[ "$nginx" == true ]] && def=443
+    read -rp "  客户端连接端口（公网端口）[$def]: " ext || return 2
+    public="${ext:-$def}"
+    _is_valid_port "$public" && [[ "$public" =~ ^[1-9][0-9]{0,4}$ ]] || { _err "公网端口无效"; return 1; }
+    if [[ "$nginx" == true && "$public" == "$port" ]]; then _err "反代端口与回环端口重复"; return 1; fi
+    read -rp "  连接地址（域名或 IP）[$sni]: " addr || return 2
+    addr="${addr:-$sni}"
+    _is_valid_host "$addr" && [[ "$addr" =~ ^[A-Za-z0-9.:-]+$ ]] || { _err "地址无效"; return 1; }
+    if [[ "$proto" == vless-xhttp-cdn ]]; then
+        _is_valid_dns_name "$addr" && ! _is_valid_ipv4 "$addr" || { _err "CDN 请填写域名"; return 1; }
+    fi
+    if [[ -n "$replace" ]]; then old=$(db_inst xray_core "$proto" "$replace") || return 1; fi
+    if [[ "$proto" != vless-tcp-enc ]]; then
+        def=$(jq -r '.path // empty' <<<"$old")
+        [[ -n "$def" ]] || def="/$(openssl rand -hex 10)"
+        read -rp "  XHTTP 路径 [$def]: " path || return 2
+        path="${path:-$def}"
+        [[ "$path" =~ ^/[A-Za-z0-9_-][A-Za-z0-9_/-]*$ && "$path" != *//* && "$path" != /sub && "$path" != /sub/* ]] || {
+            _err "请选择独立路径，只允许字母、数字、斜线、下划线、短横线"; return 1; }
+        if [[ "$nginx" == true ]]; then mode=packet-up
+        else
+            def=auto; [[ "$proto" == vless-xhttp-cdn ]] && def=packet-up
+            read -rp "  XHTTP 模式 auto/packet-up/stream-up/stream-one [$def]: " mode || return 2
+            mode="${mode:-$def}"
+            case "$mode" in auto|stream-up|stream-one|packet-up) ;; *) _err "无效模式"; return 1 ;; esac
+        fi
+    fi
+    _info "Xray 独立直连出口，$addr:$public → 本机 $port，TLS 域名 $sni ${mode:+模式 $mode}"
+    _ask_yes "确认安装 $(get_protocol_name "$proto")?" || return 2
+    install_xray || return 1
+    if [[ -n "$old" ]]; then
+        XR_DEC=$(jq -er '.decryption' <<<"$old") && XR_ENC=$(jq -er '.encryption' <<<"$old") || return 1
+    else
+        _xr_keys || { _err "无法获取成对的 VLESS Encryption 参数"; return 1; }
+    fi
+    id=$(gen_uuid) || return 1
+    cfg=$(printf '%s\n%s\n' "$XR_DEC" "$XR_ENC" | jq -Rs --argjson pt "$port" --argjson ext "$public" \
+        --arg h "$sni" --arg addr "$addr" --arg path "$path" --arg mode "$mode" --argjson ng "$nginx" '
+        (split("\n")) as $k | {port:$pt,public_port:$ext,sni:$h,address:$addr,nginx:$ng,
+        path:$path,mode:$mode,decryption:$k[0],encryption:$k[1]}') || return 1
+    _xr_register "$proto" "$cfg" "$replace" "$id" || { _err "Xray 安装失败，原数据库已保留"; return 1; }
+    [[ "$nginx" == true ]] || allow_port "$port" tcp >&2
+    INSTALLED_PORTS+=("$proto:$port")
+    return 0
+}
+
+
+_xr_cpu() {
+    local n="${1:-}" path old
+    [[ "$n" =~ ^(0|[1-9][0-9]{0,2})$ ]] || { _err "CPU 限额应为 0–999，100 表示一核"; return 1; }
+    if [[ "$DISTRO" == alpine ]]; then
+        path="/etc/conf.d/$XR_SVC"
+        if [[ -e "$path" ]]; then
+            old=$(sed -n '1s/^# Songbox CPU quota: //p' "$path")
+            [[ ! -L "$path" && "$old" =~ ^[1-9][0-9]{0,2}$ ]] && cmp -s "$path" <(_write_openrc_cpu_quota "$old") ||
+                { _err "已有非托管 OpenRC 配置"; return 1; }
+        fi
+        if [[ "$n" == 0 ]]; then rm -f "$path" || return 1
+        else _write_openrc_cpu_quota "$n" >"$path" || return 1; fi
+    else
+        path="$SYSTEMD_DIR/$XR_SVC.service.d/91-musicbox-cpu.conf"
+        mkdir -p "$(dirname "$path")" || return 1
+        if [[ "$n" == 0 ]]; then rm -f "$path" || return 1
+        else printf '[Service]\nCPUQuota=%s%%\n' "$n" >"$path" || return 1; fi
+        systemctl daemon-reload || return 1
+    fi
+    if _xr_running; then svc restart "$XR_SVC" && _xr_healthy || return 1; fi
+    _ok "Xray CPU 限额已设置为 $n%（0 表示移除独立限额，实际生效取决于 cgroup 支持）"
+}
+
+_xr_cli() {
+    local act="${1:-status}" tmp
+    case "$act" in
+        status)
+            if [[ -x "$XR_BIN" ]]; then _info "Musicbox Xray v$(_xr_version "$XR_BIN")"; else _info "未安装 Xray"; fi
+            if _xr_running; then _ok "Xray 正在运行"; else _info "Xray 未运行"; fi
+            return 0 ;;
+        update) _xr_upgrade "${2:-latest}"; return $? ;;
+        purge)
+            ! _xr_has || { _err "请先卸载所有 Xray 协议"; return 1; }
+            [[ "$XR_BIN" == /usr/local/bin/musicbox-xray ]] || { _err "保留自定义内核文件"; return 1; }
+            _xr_remove && rm -f "$XR_BIN"; return $? ;;
+    esac
+    _xr_has || { _err "尚未安装 Xray 协议"; return 1; }
+    case "$act" in
+        check)
+            tmp=$(mktemp -d "$CFG/.xr-check.XXXXXX") || return 1
+            if _xr_validate "$DB_FILE" "$tmp/test.json"; then rm -rf "$tmp"; _ok "Xray 校验通过"
+            else rm -rf "$tmp"; return 1; fi ;;
+        start|restart) _xr_apply "$DB_FILE" start && _refresh_subscription_files ;;
+        stop)
+            touch "$CFG/xray.paused" || return 1
+            if _xr_running; then svc stop "$XR_SVC" || { rm -f "$CFG/xray.paused"; return 1; }; fi
+            svc disable "$XR_SVC" >/dev/null 2>&1 || :
+            _ok "Xray 已停止，其他服务保持原状态" ;;
+        cpu) _xr_cpu "${2:-}" ;;
+        nginx) _xr_nginx "$DB_FILE" && { [[ ! -s "$CFG/xray-nginx.inc" ]] || cat "$CFG/xray-nginx.inc"; } ;;
+        logs)
+            if [[ "$DISTRO" == alpine ]]; then grep -i musicbox-xray /var/log/messages 2>/dev/null | tail -50 || _warn "未找到日志"
+            else journalctl -u "$XR_SVC" -n 60 --no-pager; fi ;;
+        *) _err "用法：mb --xray status|check|start|stop|restart|update [版本]|cpu 百分比|nginx|logs|purge"; return 1 ;;
+    esac
+}
+
+_xr_menu() {
+    local n v
+    while true; do
+        _header
+        _xr_cli status
+        _item 1 "启动 / 重建 Xray"
+        _item 2 "仅停止 Xray"
+        _item 3 "离线校验配置"
+        _item 4 "更新 Xray（校验摘要，启动失败自动回滚）"
+        _item 5 "独立 CPU 限额"
+        _item 6 "查看 Nginx 共用端口片段"
+        _item 7 "查看日志"
+        _item 8 "移除未使用的 Musicbox Xray 内核"
+        _item 0 "返回"
+        read -rp "  请选择: " n || return
+        case "$n" in
+            1) _xr_cli start ;; 2) _xr_cli stop ;; 3) _xr_cli check ;;
+            4) read -rp "  正式版号（回车取最新版）: " v; _xr_cli update "${v:-latest}" ;;
+            5) read -rp "  百分比，100 为一核，0 取消: " v; _xr_cli cpu "$v" ;;
+            6) _xr_cli nginx ;; 7) _xr_cli logs ;;
+            8) _ask_yes "确认移除专用内核？" && _xr_cli purge ;;
+            0|"") return 0 ;; *) continue ;;
+        esac
+        _pause
+    done
+}
+
+_xr_post_install() {
+    local p
+    for p in "$@"; do
+        if [[ "$(proto_core "$p")" != xray_core ]]; then start_services; return $?; fi
+    done
+    # 单独增加 Xray 服务时避免重启已运行的 Sing-box / Snell。
+    create_watchdog_service || return 1
+    if [[ ! -f "$CFG/paused" ]]; then
+        svc enable vless-watchdog >/dev/null 2>&1 || :
+        svc restart vless-watchdog >/dev/null 2>&1 || svc start vless-watchdog >/dev/null 2>&1 || _warn "请检查 watchdog"
+    fi
+    _xr_running
+}
+
+_xr_client_fields() {
+    # 本函数的局部调用者声明 port、enc、mode。绝不向客户端传递 decryption。
+    port=$(jq -er '.public_port // .port' <<<"$1") || return 1
+    enc=$(jq -er '.encryption' <<<"$1") || return 1
+    mode=$(jq -r '.mode // "auto"' <<<"$1") || return 1
+    _is_valid_port "$port" && [[ "$enc" =~ ^mlkem768x25519plus\.native\.[01]rtt\.[a-zA-Z0-9_-]+$ ]]
+}
+
+
 # 服务单元与启动管理
 #═══════════════════════════════════════════════════════════════════════════════
 readonly WARP_CONF_FILE="$CFG/warp.json"
@@ -5868,7 +6378,7 @@ declare -A SNELL_CONF=(
 )
 
 _write_openrc() {  # name desc cmd args [env] [retry] [start_pre_cmd]
-    local name="$1" desc="$2" cmd="$3" service_args="$4" env="$5" retry="${6:-0}" pre="${7:-}"
+    local name="$1" desc="$2" cmd="$3" service_args="$4" env="${5:-}" retry="${6:-0}" pre="${7:-}"
     cat >"/etc/init.d/${name}" <<EOF
 #!/sbin/openrc-run
 name="${desc}"
@@ -6023,6 +6533,10 @@ svc_list() {
     local db="$CFG/db.json" p
     [[ -f "$db" ]] || return
     [[ -n "$(jq -r '.singbox | keys[]?' "$db" 2>/dev/null)" ]] && echo "vless-singbox:sing-box"
+    if [[ ! -f "$CFG/xray.paused" && ! -f "$CFG/paused" && -s "$CFG/xray-core.json" ]] &&
+       jq -e '(.xray_core // {}) | length>0' "$db" >/dev/null 2>&1; then
+        echo "vless-mb-xray:musicbox-xray"
+    fi
     for p in $(jq -r '.snell | keys[]?' "$db" 2>/dev/null); do
         case "$p" in
             snell)              echo "vless-snell:snell-server" ;;
@@ -6053,7 +6567,7 @@ done
 EOFW
     chmod +x "$CFG/watchdog.sh"
     if [[ "$DISTRO" == "alpine" ]]; then
-        _write_openrc "vless-watchdog" "VLESS Watchdog" "/bin/bash" "$CFG/watchdog.sh"
+        _write_openrc "vless-watchdog" "VLESS Watchdog" "/bin/bash" "$CFG/watchdog.sh" ""
     else
         _write_systemd "vless-watchdog" "VLESS Watchdog" "/bin/bash $CFG/watchdog.sh"
     fi
@@ -6235,6 +6749,11 @@ start_services() {
             _err "$(get_protocol_name "$proto") 服务未运行"; failed+=("$svc"); }
     done
 
+    if _xr_has; then
+        _xr_apply "$DB_FILE" start || failed+=("$XR_SVC")
+    elif [[ -f "$(_xr_unit)" ]]; then
+        _xr_remove || failed+=("$XR_SVC")
+    fi
     create_watchdog_service
     svc enable vless-watchdog 2>/dev/null
     svc status vless-watchdog >/dev/null 2>&1 || svc start vless-watchdog 2>/dev/null || true
@@ -6248,7 +6767,7 @@ start_services() {
 
 stop_services() {
     local stopped=() s
-    for s in vless-watchdog "$SB_SVC"; do
+    for s in vless-watchdog "$SB_SVC" "$XR_SVC"; do
         svc status "$s" >/dev/null 2>&1 && { svc stop "$s"; stopped+=("$s"); }
     done
     local proto
@@ -6265,6 +6784,8 @@ restart_all_services() { stop_services; sleep 1; start_services; }
 
 # 配置变更后热重建（用户/分流/节点变更时调用）
 reload_config() {
+    if [[ "${1:-}" == xray_core ]]; then _xr_apply "$DB_FILE" reload; return $?; fi
+    if [[ -z "${1:-}" ]] && _xr_has; then _xr_apply "$DB_FILE" reload || return 1; fi
     local sb_protos; sb_protos=$(get_singbox_protocols)
     [[ -z "$sb_protos" ]] && return 0
     gen_hop_nat_script
@@ -6595,6 +7116,15 @@ build_share_link() {
     local name; name=$(urlencode "$label")
 
     case "$proto" in
+        vless-xhttp-enc|vless-xhttp-cdn|vless-tcp-enc)
+            local enc mode query net=tcp
+            _xr_client_fields "$cfg" || return 1
+            [[ "$proto" == vless-tcp-enc ]] || net=xhttp
+            query="encryption=$(urlencode "$enc")&security=tls&type=$net&sni=$(urlencode "$sni")&fp=chrome&flow=xtls-rprx-vision"
+            if [[ "$net" == xhttp ]]; then
+                query+="&host=$(urlencode "$sni")&path=$(urlencode "$path")&mode=$mode&alpn=h2"
+            fi
+            printf 'vless://%s@%s:%s?%s#%s\n' "$secret" "$addr" "$port" "$query" "$name" ;;
         vless-reality)
             local pbk sid
             pbk=$(echo "$cfg" | jq -r '.public_key')
@@ -6670,6 +7200,15 @@ _surge_vless_line() {  # proto cfg fallback_addr label secret
     sni=$(echo "$cfg" | jq -r '.sni // empty')
     line="${label} = vless, ${addr}, ${port}, username=${secret}"
     case "$proto" in
+        vless-xhttp-enc|vless-xhttp-cdn|vless-tcp-enc)
+            local enc mode
+            _xr_client_fields "$cfg" || return 1
+            line="$label = vless, $addr, $port, username=$secret, tls=true, sni=$sni, skip-cert-verify=false"
+            line+=", flow=xtls-rprx-vision, encryption=$enc"
+            if [[ "$proto" != vless-tcp-enc ]]; then
+                path=$(jq -er '.path' <<<"$cfg") || return 1
+                line+=", xhttp=true, xhttp-path=$path, xhttp-host=$sni, xhttp-mode=$mode"
+            fi ;;
         vless-reality)
             pbk=$(echo "$cfg" | jq -r '.public_key')
             sid=$(echo "$cfg" | jq -r '.short_id // empty')
@@ -6708,7 +7247,7 @@ print_client_snippet() {
     sni=$(echo "$cfg" | jq -r '.sni // empty')
     [[ -z "$uname" ]] && uname=$(echo "$cfg" | jq -r '.username // empty')
     case "$proto" in
-        vless-reality|vless-vision|vless-ws|vless-ws-notls)
+        vless-xhttp-enc|vless-xhttp-cdn|vless-tcp-enc|vless-reality|vless-vision|vless-ws|vless-ws-notls)
             echo -e "  ${Y}Surge (iOS 6.0+ / Mac 6.12+):${NC}" >&2
             printf '  %b%s%b\n' "$C" "$(_surge_vless_line "$proto" "$cfg" "$addr" "$label" "$secret")" "$NC" >&2 ;;
         snell|snell-v5|snell-v6)
@@ -6766,6 +7305,11 @@ _primary_user_name() {
 # 保证订阅/链接生成不会静默漏掉这些节点。
 _instance_user_pairs() {
     local proto="$1" cfg="$2" pairs
+    if [[ " $XR_PROTOCOLS " == *" $proto "* ]]; then
+        jq -r --arg today "$(date +%F)" '.users[]? | select(.enabled != false and
+          ((.expire_date // "")=="" or .expire_date >= $today)) | "\(.name)|\(.secret)"' <<<"$cfg"
+        return $?
+    fi
     pairs=$(echo "$cfg" | jq -r '[(.users // [])[] | select(.enabled != false)] | .[] | "\(.name)|\(.secret)"')
     if [[ -n "$pairs" ]]; then
         echo "$pairs"
@@ -6823,6 +7367,9 @@ show_single_protocol_info() {
     [[ -n "$ipv4" ]] && echo -e "  IPv4: ${G}${ipv4}${NC}" >&2
     [[ -n "$ipv6" ]] && echo -e "  IPv6: ${G}${ipv6}${NC}" >&2
     echo -e "  端口: ${G}${port}${NC}" >&2
+    if [[ "$core" == xray_core ]]; then
+        _info "客户端地址 $(jq -r '.address' <<<"$cfg")  公网端口 $(jq -r '.public_port // .port' <<<"$cfg")"
+    fi
     local pob; pob=$(echo "$cfg" | jq -r '.outbound // empty')
     [[ -n "$pob" ]] && echo -e "  出口: ${C}$(_outbound_display "$pob")${NC} ${D}(专用端口，全部流量固定走该出口)${NC}" >&2
 
@@ -6844,7 +7391,8 @@ show_single_protocol_info() {
 
     # 用户与链接
     local users_json cnt_users
-    users_json=$(echo "$cfg" | jq -c '[(.users // [])[] | select((.enabled // true) == true)]')
+    users_json=$(jq -c --arg c "$core" --arg t "$(date +%F)" '[(.users // [])[] |
+        select(.enabled != false and ($c!="xray_core" or (.expire_date // "")=="" or .expire_date >= $t))]' <<<"$cfg")
     cnt_users=$(echo "$users_json" | jq 'length')
     _line
 
@@ -6853,7 +7401,7 @@ show_single_protocol_info() {
     if [[ "$cnt_users" -gt 0 ]]; then
         while IFS='|' read -r uname secret; do
             [[ -z "$uname" ]] && continue
-            label=$(_node_label "$proto" "$cc" "$uname")
+            label=$(_node_label "$proto" "$cc" "$uname" "$cfg")
             echo -e "  ${Y}用户: ${uname}${NC}" >&2
             link=$(build_share_link "$proto" "$cfg" "$addr" "$label" "$secret" "$uname")
             if [[ -n "$link" ]]; then
@@ -6863,6 +7411,8 @@ show_single_protocol_info() {
             print_client_snippet "$proto" "$cfg" "$addr" "$label" "$secret" "$uname"
             echo "" >&2
         done < <(echo "$users_json" | jq -r '.[] | "\(.name)|\(.secret)"')
+    elif [[ "$core" == xray_core ]]; then
+        _info "暂无启用的用户"
     else
         secret=$(_primary_secret "$proto" "$cfg")
         label=$(_node_label "$proto" "$cc" "")
@@ -6873,6 +7423,8 @@ show_single_protocol_info() {
 
     _line
     local sni; sni=$(echo "$cfg" | jq -r '.sni // empty')
+    elif [[ "$core" == xray_core && -n "$sni" ]] && ! _cert_real_for "$sni"; then
+        _warn "请修复 Xray 域名证书，客户端保持严格验证"
     if [[ -n "$sni" ]] && ! _cert_real_for "$sni" && [[ "$proto" != "vless-reality" ]]; then
         echo -e "  ${Y}⚠ 当前使用自签证书，客户端需开启「跳过证书验证 / allowInsecure」${NC}" >&2
     fi
@@ -6898,7 +7450,7 @@ show_all_share_links() {
             echo -e "  ${Y}$(get_protocol_name "$proto") (端口 $(echo "$cfg" | jq -r '.port'))${NC}" >&2
             while IFS='|' read -r uname secret; do
                 [[ -z "$uname" ]] && continue
-                label=$(_node_label "$proto" "$cc" "$uname")
+                label=$(_node_label "$proto" "$cc" "$uname" "$cfg")
                 link=$(build_share_link "$proto" "$cfg" "$addr" "$label" "$secret" "$uname")
                 [[ -n "$link" ]] && echo -e "  ${G}${link}${NC}" >&2
                 print_client_snippet "$proto" "$cfg" "$addr" "$label" "$secret" "$uname"
@@ -6925,6 +7477,14 @@ show_all_protocols_info() {
                 arr+=("$proto"); ((idx++))
             done
             echo "" >&2
+        fi
+        if _xr_has; then
+            echo -e "  ${Y}Xray-core 协议 (服务: ${XR_SVC}):${NC}" >&2
+            for proto in $(get_xray_protocols); do
+                ports=$(db_list_ports xray_core "$proto" | paste -sd, -)
+                _item "$idx" "$(get_protocol_name "$proto") ${D}- 端口: ${ports}${NC}"
+                arr+=("$proto"); ((idx++))
+            done
         fi
         local sn; sn=$(get_snell_protocols)
         if [[ -n "$sn" ]]; then
@@ -6970,6 +7530,7 @@ show_services_status() {
             echo -e "  ${R}●${NC} Sing-box - ${R}已停止${NC}" >&2
         fi
     fi
+    if _xr_has; then _xr_cli status; fi
     local proto
     for proto in $(get_snell_protocols); do
         if svc status "vless-${proto}" >/dev/null 2>&1; then
@@ -6993,7 +7554,7 @@ sync_traffic_counters() {
     iptables -C INPUT -j "$TRAFFIC_CHAIN" 2>/dev/null || iptables -I INPUT 1 -j "$TRAFFIC_CHAIN" 2>/dev/null || true
     iptables -F "$TRAFFIC_CHAIN" 2>/dev/null || true
     local core proto port
-    for core in singbox snell; do
+    for core in singbox snell xray_core; do
         for proto in $(db_list_protocols "$core"); do
             while IFS= read -r port; do
                 [[ -z "$port" ]] && continue
@@ -7014,7 +7575,7 @@ show_port_traffic() {
     printf "  ${W}%-22s %-8s %-14s %-14s${NC}\n" "协议" "端口" "TCP" "UDP" >&2
     _line
     local core proto port tcp udp
-    for core in singbox snell; do
+    for core in singbox snell xray_core; do
         for proto in $(db_list_protocols "$core"); do
             while IFS= read -r port; do
                 [[ -z "$port" ]] && continue
@@ -7312,6 +7873,18 @@ parse_share_link() {
             flow=$(_qparam "$params" flow); net=$(_qparam "$params" type); [[ -z "$net" ]] && net="tcp"
             path=$(_qparam "$params" path); [[ -z "$path" ]] && path="/"
             host=$(_qparam "$params" host)
+            local enc mode
+            enc=$(_qparam "$params" encryption); mode=$(_qparam "$params" mode)
+            if [[ "$net" == xhttp || "$net" == splithttp || ( -n "$enc" && "$enc" != none ) ]]; then
+                # 保留解析结果供导入工具使用，Sing-box 链式出站必须显式拒绝不支持的组合。
+                [[ -n "$name" ]] || name="vless-$h-$p"
+                jq -nc --arg n "$name" --arg s "$h" --argjson p "$p" --arg id "$uuid" --arg sec "$sec" \
+                    --arg sni "$sni" --arg f "$flow" --arg net "$net" --arg path "$path" --arg host "$host" \
+                    --arg e "$enc" --arg mode "${mode:-auto}" \
+                    '{type:"vless",name:$n,server:$s,port:$p,uuid:$id,security:$sec,sni:$sni,flow:$f,network:$net,
+                      encryption:$e,mode:$mode,path:$path,host:$host,requires_xray:true,insecure:"false"}'
+                return $?
+            fi
             [[ -z "$name" ]] && name="vless-${h##*.}-${p}"
             out=$(jq -nc --arg n "$name" --arg s "$h" --argjson p "$p" --arg id "$uuid" --arg sec "$sec" \
                 --arg sni "$sni" --arg pbk "$pbk" --arg sid "$sid" --arg flow "$flow" --arg net "$net" \
@@ -7385,6 +7958,9 @@ chain_add_link() {
     local link; _read_secret link "  分享链接: "
     [[ -z "$link" ]] && return 0
     local node; node=$(parse_share_link "$link") || { _err "链接解析失败，请检查格式"; return 1; }
+    if jq -e '.requires_xray==true' <<<"$node" >/dev/null; then
+        _err "当前链式出口属于 Sing-box，不支持 XHTTP/ENC"; return 1
+    fi
     local orig; orig=$(echo "$node" | jq -r '.name')
     local safe; safe=$(_sanitize_node_name "$orig")
     echo "" >&2; _line
@@ -7419,6 +7995,9 @@ chain_import_subscription() {
         line=$(echo "$line" | tr -d '\r')
         [[ -z "$line" || "$line" == \#* || "$line" != *"://"* ]] && continue
         node=$(parse_share_link "$line" 2>/dev/null) || continue
+        if jq -e '.requires_xray==true' <<<"$node" >/dev/null; then
+            _warn "已跳过不受 Sing-box 链式出站支持的 XHTTP/ENC 节点"; continue
+        fi
         echo "$node" >>"$tmp"; ((cnt++))
     done <<<"$content"
 
@@ -8606,7 +9185,7 @@ _select_port_protocol() {
     done
     _item "0" "返回"
     _line
-    echo -e "  ${D}Snell 由独立进程承载、不经过 Sing-box 路由，无法绑定出口${NC}" >&2
+    echo -e "  ${D}Snell 与 Xray 由独立进程承载、不经过 Sing-box 路由，无法绑定出口${NC}" >&2
     local ch; read -rp "  请选择: " ch
     [[ "$ch" =~ ^[0-9]+$ ]] && (( ch >= 1 && ch <= ${#opts[@]} )) || return 1
     echo "${opts[$((ch-1))]}"
@@ -8846,7 +9425,7 @@ manage_routing() {
 # 证书管理（独立入口）
 #═══════════════════════════════════════════════════════════════════════════════
 # 需要真实/自签 TLS 证书文件的协议（REALITY 用的是伪装 SNI，不需要本地证书）
-readonly CERT_TLS_PROTOCOLS="vless-vision vless-ws vmess-ws trojan trojan-ws hy2 tuic anytls naive"
+readonly CERT_TLS_PROTOCOLS="vless-vision vless-ws vmess-ws trojan trojan-ws hy2 tuic anytls naive $XR_PROTOCOLS"
 
 _cert_protocols_installed() {
     local p q out=()
@@ -8949,6 +9528,11 @@ _sync_protocols_sni() {
     while IFS= read -r p; do
         [[ -z "$p" ]] && continue
         core=$(proto_core "$p")
+        if [[ "$core" == xray_core ]]; then
+            _db_apply --arg p "$p" --arg d "$new_domain" '
+              .xray_core[$p] |= map(if .address==.sni then .address=$d else . end | .sni=$d)' && ((changed++))
+            continue
+        fi
         db_set_inst_field "$core" "$p" all sni "$new_domain"
         [[ "$p" == "naive" ]] && db_set_inst_field "$core" "$p" all domain "$new_domain"
         ((changed++))
@@ -9105,6 +9689,7 @@ cert_force_renew() {
 }
 
 cert_gen_self() {
+    if _xr_has; then _err "Xray 正在使用受信证书，请勿替换为自签证书"; return 1; fi
     echo "" >&2
     _warn "自签证书要求客户端勾选「跳过证书验证 / insecure」，NaiveProxy 不可用"
     local cur=""
@@ -9399,7 +9984,7 @@ manage_certificates() {
 _recommend_port() {
     local proto="$1" p
     case "$proto" in
-        vless-vision|vless-ws|vmess-ws|trojan|trojan-ws|naive|anytls|ss2022-shadowtls|snell-shadowtls|snell-v5-shadowtls)
+        vless-xhttp-enc|vless-xhttp-cdn|vless-tcp-enc|vless-vision|vless-ws|vmess-ws|trojan|trojan-ws|naive|anytls|ss2022-shadowtls|snell-shadowtls|snell-v5-shadowtls)
             for p in 443 8443 2096; do
                 ss -tuln 2>/dev/null | grep -qE ":${p}[^0-9]" && continue
                 is_internal_port_occupied "$p" >/dev/null && continue
@@ -9413,6 +9998,7 @@ _recommend_port() {
 _ask_port() {  # _ask_port <proto> [replace_port]
     local proto="$1" replace="${2:-}" rec
     rec="${replace:-$(_recommend_port "$proto")}"
+    if [[ "${XR_LOCAL_ONLY:-false}" == true && -z "$replace" ]]; then rec=$(gen_port); fi
     echo "" >&2
     _line
     echo -e "  ${W}端口配置 - $(get_protocol_name "$proto")${NC}" >&2
@@ -9444,10 +10030,12 @@ _ask_port() {  # _ask_port <proto> [replace_port]
         fi
         if ss -tuln 2>/dev/null | grep -qE ":${port}[^0-9]"; then
             if [[ -n "$replace" && "$port" == "$replace" ]]; then echo "$port"; return 0; fi
+            if [[ "$(proto_core "$proto")" == xray_core ]]; then _err "此端口已被占用，另选端口"; continue; fi
             _warn "端口 $port 已被系统进程占用"
             _ask_yes "强制使用?" && { echo "$port"; return 0; }
             continue
         fi
+        if [[ "$(proto_core "$proto")" == xray_core ]]; then echo "$port"; return 0; fi
         # 放行防火墙 + 可达性自检
         case "$proto" in
             hy2|tuic) allow_port_both "$port" >&2 ;;
@@ -9590,7 +10178,7 @@ _handle_existing_protocol() {
 select_protocol() {
     echo "" >&2
     _line
-    echo -e "  ${W}选择代理协议${NC} ${D}(Sing-box 统一内核)${NC}" >&2
+    echo -e "  ${W}选择代理协议${NC} ${D}(Sing-box / Xray 双内核)${NC}" >&2
     _line
     _item "1"  "VLESS + REALITY ${D}(推荐，抗封锁)${NC}"
     _item "2"  "VLESS-Vision ${D}(TCP+TLS+xtls-rprx-vision)${NC}"
@@ -9613,9 +10201,14 @@ select_protocol() {
     _item "16" "Snell v5"
     _item "17" "Snell v6 ${D}(Beta)${NC}"
     _item "18" "Snell + ShadowTLS(v3)"
+    _line
+    echo -e "  ${W}Xray-core 独立服务（按需安装，要求有效域名证书）${NC}" >&2
+    _item "19" "VLESS + ENC + XHTTP + TLS + Vision"
+    _item "20" "VLESS + ENC + XHTTP + TLS + Vision（CDN）"
+    _item "21" "VLESS + ENC + TCP + TLS + Vision"
     _item "0"  "返回"
     _line
-    echo -e "  ${D}已移除（Sing-box 不支持）: VLESS-XHTTP / XHTTP-CDN / VLESS-Encryption / SOCKS5+TLS${NC}" >&2
+    echo -e "  ${D}19–21 使用独立直连出口，不继承 Sing-box 分流。${NC}" >&2
     echo -e "  ${D}支持多选：用空格或英文逗号分隔，例如 1 8 9 或 1,8,9${NC}" >&2
     echo -e "  ${D}会按你输入的顺序依次进入各协议的安装流程${NC}" >&2
     _line
@@ -9624,7 +10217,7 @@ select_protocol() {
     SELECTED_PROTOCOLS=()
     local input tok seen=""
     while true; do
-        read -rp "  选择协议 [0-18]: " input
+        read -rp "  选择协议 [0-21]: " input
         [[ -z "$input" ]] && { _err "不能为空"; continue; }
         input=$(echo "$input" | tr ',' ' ' | tr -s ' ')
         [[ "$input" == *"0"* ]] && { for tok in $input; do [[ "$tok" == "0" ]] && return 1; done; }
@@ -9664,6 +10257,9 @@ select_protocol() {
                     _item "2" "Snell v5 + ShadowTLS"
                     local sc2; read -rp "  请选择 [2]: " sc2
                     [[ "${sc2:-2}" == "1" ]] && p="snell-shadowtls" || p="snell-v5-shadowtls" ;;
+                19) p="vless-xhttp-enc" ;;
+                20) p="vless-xhttp-cdn" ;;
+                21) p="vless-tcp-enc" ;;
                 *) _err "无效选项: ${tok}"; bad=true; break ;;
             esac
             [[ -z "$p" ]] && continue
@@ -9725,6 +10321,9 @@ _install_one_protocol() {
     _handle_existing_protocol "$proto" || return 2
     local replace="$INSTALL_REPLACE_PORT"
 
+    if [[ "$core" == xray_core ]]; then
+        _xr_install_instance "$proto" "$replace"; return $?
+    fi
     [[ "$proto" == ss2022* ]] && sync_time
 
     # 内核按需安装（已装则内部直接返回）
@@ -10074,7 +10673,7 @@ do_install() {
 
     #── 公共收尾：只做一次 ──────────────────────────────────────────────────────
     _info "创建服务并启动..."
-    if start_services; then
+    if _xr_post_install "${ok_list[@]}"; then
         create_shortcut
         sync_traffic_counters 2>/dev/null || true
         _refresh_subscription_files
@@ -10146,10 +10745,19 @@ uninstall_specific_protocol() {
 
     if [[ "$target" == "all" ]]; then
         unregister_protocol "$proto"
+        [[ $? == 0 ]] || { _err "更新数据库失败，未卸载"; return 1; }
     else
         db_remove_port "$core" "$proto" "$target"
+        [[ $? == 0 ]] || { _err "更新数据库失败，未卸载"; return 1; }
     fi
 
+    if [[ "$core" == xray_core ]]; then
+        if ! _xr_has; then _xr_remove || return 1; fi
+        sync_traffic_counters 2>/dev/null || true
+        _refresh_subscription_files
+        _ok "已卸载此 Xray 实例，原有 Sing-box 未重启"
+        _pause; return 0
+    fi
     if [[ "$core" == "snell" ]] && ! db_exists snell "$proto"; then
         local svc="vless-${proto}"
         svc stop "$svc" 2>/dev/null; svc disable "$svc" 2>/dev/null
@@ -10168,7 +10776,7 @@ uninstall_specific_protocol() {
         rm -f "$SB_CONFIG"
         _info "已无 Sing-box 协议，服务已停止"
     else
-        reload_config
+        reload_config singbox
     fi
     sync_traffic_counters 2>/dev/null || true
     _refresh_subscription_files
@@ -10272,7 +10880,7 @@ _add_user() {
     fi
 
     local routing=""
-    if _ask_yes "是否为该用户配置专属出口路由?"; then
+    if [[ "$core" != xray_core ]] && _ask_yes "是否为该用户配置专属出口路由?"; then
         routing=$(_select_outbound "选择该用户的出口" "true") || routing=""
     fi
 
@@ -10281,14 +10889,14 @@ _add_user() {
     echo -e "  用户名: ${G}${name}${NC}" >&2
     echo -e "  凭证  : ${G}${secret}${NC}" >&2
     echo -e "  配额  : ${G}${quota_gb} GB${NC}   到期: ${G}${expire:-永久}${NC}" >&2
-    echo -e "  出口  : ${G}$( [[ -n "$routing" ]] && _outbound_display "$routing" || echo "全局规则" )${NC}" >&2
+    echo -e "  出口  : ${G}$( if [[ "$core" == xray_core ]]; then echo Xray直连; else [[ -n "$routing" ]] && _outbound_display "$routing" || echo "全局规则"; fi )${NC}" >&2
     _line
     _ask_yes "确认添加?" || return 0
 
     if db_add_user "$core" "$proto" "$name" "$secret" "$quota_gb" "$expire" "$routing"; then
         _ok "用户 $name 已添加"
         [[ -n "$expire" ]] && install_expire_cron
-        reload_config
+        if [[ "$core" != xray_core ]]; then reload_config "$core"; fi
         _refresh_subscription_files
     else
         _err "添加失败"
@@ -10325,7 +10933,7 @@ _show_user_links() {
         local un sec label link
         while IFS='|' read -r un sec; do
             [[ -z "$un" ]] && continue
-            label=$(_node_label "$proto" "$cc" "$un")
+            label=$(_node_label "$proto" "$cc" "$un" "$cfg")
             link=$(build_share_link "$proto" "$cfg" "$addr" "$label" "$sec" "$un")
             [[ -n "$link" ]] && echo -e "  ${G}${link}${NC}" >&2
             print_client_snippet "$proto" "$cfg" "$addr" "$label" "$sec" "$un"
@@ -10347,15 +10955,16 @@ install_expire_cron() {
 }
 
 check_and_disable_expired() {
-    local count=0 line core proto name exp
+    local has_sb=0 count=0 line core proto name exp
     while IFS='|' read -r core proto name exp; do
         [[ -z "$name" ]] && continue
-        db_set_user_enabled "$core" "$proto" "$name" false
+        db_set_user_enabled "$core" "$proto" "$name" false || { _err "禁用过期用户失败：$name"; continue; }
+        [[ "$core" == singbox ]] && has_sb=1
         echo "[$(date '+%F %T')] 禁用过期用户: $name ($proto, 到期 $exp)" >>"$CFG/expire.log"
         ((count++))
     done < <(db_expired_users)
     if [[ "$count" -gt 0 ]]; then
-        reload_config
+        if ((has_sb)); then reload_config singbox; fi
         _refresh_subscription_files
     fi
     echo "$count"
@@ -10396,7 +11005,8 @@ manage_users() {
                 local u; u=$(_pick_user "$SELECTED_CORE" "$SELECTED_PROTO") || { _pause; continue; }
                 if _ask_yes "确认删除用户 $u?"; then
                     db_del_user "$SELECTED_CORE" "$SELECTED_PROTO" "$u"
-                    _ok "已删除"; reload_config
+                    [[ $? == 0 ]] || { _err "删除失败"; _pause; continue; }
+                    _ok "已删除"; if [[ "$SELECTED_CORE" != xray_core ]]; then reload_config "$SELECTED_CORE"; fi
                     _refresh_subscription_files
                 fi
                 _pause ;;
@@ -10414,11 +11024,11 @@ manage_users() {
                 local u; u=$(_pick_user "$SELECTED_CORE" "$SELECTED_PROTO") || { _pause; continue; }
                 local cur; cur=$(db_get_user_field "$SELECTED_CORE" "$SELECTED_PROTO" "$u" enabled)
                 if [[ "$cur" == "true" ]]; then
-                    db_set_user_enabled "$SELECTED_CORE" "$SELECTED_PROTO" "$u" false; _ok "$u 已禁用"
+                    db_set_user_enabled "$SELECTED_CORE" "$SELECTED_PROTO" "$u" false || { _err "变更失败"; _pause; continue; }; _ok "$u 已禁用"
                 else
-                    db_set_user_enabled "$SELECTED_CORE" "$SELECTED_PROTO" "$u" true; _ok "$u 已启用"
+                    db_set_user_enabled "$SELECTED_CORE" "$SELECTED_PROTO" "$u" true || { _err "变更失败"; _pause; continue; }; _ok "$u 已启用"
                 fi
-                reload_config; _refresh_subscription_files; _pause ;;
+                if [[ "$SELECTED_CORE" != xray_core ]]; then reload_config "$SELECTED_CORE"; fi; _refresh_subscription_files; _pause ;;
             6)
                 _select_protocol_for_users || continue
                 _show_users_list "$SELECTED_CORE" "$SELECTED_PROTO"
@@ -10430,11 +11040,14 @@ manage_users() {
                 elif [[ "$e" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then newe="$e"
                 else _err "格式无效"; _pause; continue; fi
                 db_set_user_expire "$SELECTED_CORE" "$SELECTED_PROTO" "$u" "$newe"
+                [[ $? == 0 ]] || { _err "设置失败"; _pause; continue; }
+                _refresh_subscription_files
                 _ok "到期日期已设为: ${newe:-永久}"
                 [[ -n "$newe" ]] && install_expire_cron
                 _pause ;;
             7)
                 _select_protocol_for_users || continue
+                [[ "$SELECTED_CORE" != xray_core ]] || { _warn "Xray 用户使用独立直连出口"; _pause; continue; }
                 _show_users_list "$SELECTED_CORE" "$SELECTED_PROTO"
                 local u; u=$(_pick_user "$SELECTED_CORE" "$SELECTED_PROTO") || { _pause; continue; }
                 local r; r=$(_select_outbound "选择该用户的出口" "true") || { _info "已取消"; _pause; continue; }
@@ -10517,7 +11130,7 @@ _all_share_links_plain() {
             [[ -z "$cfg" ]] && continue
             while IFS='|' read -r un sec; do
                 [[ -z "$un" ]] && continue
-                label=$(_node_label "$proto" "$cc" "$un")
+                label=$(_node_label "$proto" "$cc" "$un" "$cfg")
                 link=$(build_share_link "$proto" "$cfg" "$addr" "$label" "$sec" "$un")
                 [[ -n "$link" ]] && echo "$link"
             done < <(_instance_user_pairs "$proto" "$cfg")
@@ -10546,7 +11159,7 @@ gen_clash_sub() {
             local un sec label
             while IFS='|' read -r un sec; do
                 [[ -z "$un" ]] && continue
-                label=$(_node_label "$proto" "$cc" "$un")
+                label=$(_node_label "$proto" "$cc" "$un" "$cfg")
                 block=$(_clash_proxy_block "$proto" "$cfg" "$iaddr" "$label" "$sec" "$un" \
                             "$port" "$sni" "$path" "$method" "$insec")
                 [[ -n "$block" ]] && { body+="${block}"$'\n'; names+="      - ${label}"$'\n'; }
@@ -10619,6 +11232,20 @@ _clash_proxy_block() {
     o+="  - name: ${label}"$'\n'
 
     case "$proto" in
+        vless-xhttp-enc|vless-xhttp-cdn|vless-tcp-enc)
+            local enc mode
+            _xr_client_fields "$cfg" || return 1
+            _k "type: vless"; _k "server: \"$addr\""; _k "port: $port"
+            _k "uuid: \"$sec\""; _k "tls: true"; _k "udp: true"
+            _k "servername: \"$sni\""; _k "skip-cert-verify: false"
+            _k "client-fingerprint: chrome"; _k "flow: xtls-rprx-vision"
+            _k "encryption: \"$enc\""
+            if [[ "$proto" == vless-tcp-enc ]]; then
+                _k "network: tcp"
+            else
+                _k "network: xhttp"; _k "alpn: [h2]"; _k "xhttp-opts:"
+                _k2 "path: \"$path\""; _k2 "host: \"$sni\""; _k2 "mode: $mode"
+            fi ;;
         vless-reality)
             _k "type: vless"; _k "server: ${addr}"; _k "port: ${port}"
             _k "uuid: ${sec}"; _k "network: tcp"; _k "tls: true"; _k "udp: true"
@@ -10727,7 +11354,7 @@ _clash_proxy_block() {
 # Surge 订阅分两份：
 #   surge.conf        兼容版，不含 VLESS。Surge 解析配置时遇到未知代理类型会整份拒载，
 #                     iOS 5.x / Mac 6.12 以下的客户端必须继续用这一份。
-#   surge-vless.conf  完整版，含 VLESS（REALITY / Vision / WS），需 Surge iOS 6.0+ / Mac 6.12+。
+#   surge-vless.conf  完整版，含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+。
 gen_surge_sub()       { _gen_surge_profile 0; }
 gen_surge_vless_sub() { _gen_surge_profile 1; }
 
@@ -10759,14 +11386,14 @@ _gen_surge_profile() {  # include_vless(0|1)
                     label=$(_node_label "$proto" "$cc" "")
                     local stfo2; stfo2=$(_snell_client_tfo "$cfg")
                     line="${label} = snell, ${iaddr}, ${port}, psk=${psk}, version=${version}, reuse=true, tfo=${stfo2}, shadow-tls-password=${stls}, shadow-tls-sni=${sni}, shadow-tls-version=3" ;;
-                vless-reality|vless-vision|vless-ws|vless-ws-notls|trojan|trojan-ws|hy2|anytls|ss-legacy|ss2022|tuic|ss2022-shadowtls|vmess-ws|socks|naive)
+                vless-xhttp-enc|vless-xhttp-cdn|vless-tcp-enc|vless-reality|vless-vision|vless-ws|vless-ws-notls|trojan|trojan-ws|hy2|anytls|ss-legacy|ss2022|tuic|ss2022-shadowtls|vmess-ws|socks|naive)
                     local un sec path
                     path=$(echo "$cfg" | jq -r '.path // "/"')
                     while IFS='|' read -r un sec; do
                         [[ -z "$un" ]] && continue
-                        label=$(_node_label "$proto" "$cc" "$un")
+                        label=$(_node_label "$proto" "$cc" "$un" "$cfg")
                         case "$proto" in
-                            vless-reality|vless-vision|vless-ws|vless-ws-notls)
+                            vless-xhttp-enc|vless-xhttp-cdn|vless-tcp-enc|vless-reality|vless-vision|vless-ws|vless-ws-notls)
                                 line=$(_surge_vless_line "$proto" "$cfg" "$iaddr" "$label" "$sec") ;;
                             trojan) line="${label} = trojan, ${iaddr}, ${port}, password=${sec}, sni=${sni}, skip-cert-verify=${scv}" ;;
                             trojan-ws) line="${label} = trojan, ${iaddr}, ${port}, password=${sec}, sni=${sni}, skip-cert-verify=${scv}, ws=true, ws-path=${path}, ws-headers=Host:${sni}" ;;
@@ -11622,6 +12249,7 @@ set_udp_limit_systemd() (
 _systemd_proxy_services() {
     local p f
     echo "$SB_SVC"
+    [[ -f "$SYSTEMD_DIR/$XR_SVC.service" ]] && echo "$XR_SVC"
     [[ -f "$SYSTEMD_DIR/$REALM_SVC.service" ]] && echo "$REALM_SVC"
     [[ -f "$SYSTEMD_DIR/$TS_SVC.service" ]] && _ts_owned && echo "$TS_SVC"
     for f in "$SYSTEMD_DIR"/vless-snell*.service; do
@@ -11649,7 +12277,7 @@ _systemd_slice_dropin() {  # service
 _systemd_cpu_attach() {  # service
     [[ "$DISTRO" == alpine ]] && return 0
     _systemd_cpu_quota_saved >/dev/null || return 0
-    case "$1" in "$SB_SVC"|"$REALM_SVC"|"$TS_SVC"|vless-snell*) _systemd_slice_dropin "$1" ;; esac
+    case "$1" in "$SB_SVC"|"$XR_SVC"|"$REALM_SVC"|"$TS_SVC"|vless-snell*) _systemd_slice_dropin "$1" ;; esac
 }
 
 _systemd_slice_cpu_max() {
@@ -11760,18 +12388,20 @@ manage_protocol_services() {
         if [[ "$DISTRO" == alpine ]]; then
             _item "c" "Sing-box CPU 限额 ${D}(NAT 机防 CPU 长时间满载)${NC}"
         else
-            _item "c" "代理服务 CPU 限额 ${D}(Sing-box/Realm/Snell 共享，NAT 机防满载)${NC}"
+            _item "c" "代理服务 CPU 限额 ${D}(Sing-box/Xray/Realm/Snell 共享，NAT 机防满载)${NC}"
         fi
         _item "u" "UDP 端口限速 ${D}(TUIC / Hysteria2 / 可选 Realm)${NC}"
         _item "f" "防火墙足迹 / 托管开关 ${D}(查看脚本写了什么)${NC}"
+        _item "x" "管理 Xray 独立服务"
         _item "0" "返回"
         _line
         local ch; read -rp "  请选择: " ch
         case "$ch" in
+            x|X) _xr_menu ;;
             1) restart_all_services && _ok "所有服务已重启"; _pause ;;
             2) stop_services; touch "$CFG/paused"; _ok "所有服务已停止"; _pause ;;
             3) start_services && _ok "所有服务已启动"; _pause ;;
-            4) generate_singbox_config && reload_config && _refresh_subscription_files; _pause ;;
+            4) generate_singbox_config && reload_config singbox && _refresh_subscription_files; _pause ;;
             5)
                 if [[ -f "$SB_CONFIG" ]]; then
                     "$SB_BIN" check -c "$SB_CONFIG" && _ok "配置校验通过" || _err "配置校验失败"
@@ -11915,10 +12545,12 @@ show_logs() {
     _item "4" "Watchdog 日志"
     _item "5" "实时跟踪 Sing-box 日志"
     _item "6" "Sing-box 日志级别 ${D}(当前: $(_sb_log_level))${NC}"
+    _item "7" "Xray 服务日志"
     _item "0" "返回"
     _line
     local ch; read -rp "  请选择: " ch
     case "$ch" in
+        7) _xr_cli logs; _pause ;;
         1) _line; [[ -f "$LOG_FILE" ]] && tail -n 50 "$LOG_FILE" >&2 || _warn "日志不存在"; _pause ;;
         2)
             _line
@@ -12107,6 +12739,7 @@ update_core_menu() {
         local sbv
         sbv=$(_sb_version); [[ -z "$sbv" ]] && sbv="未安装"
         echo -e "  ${W}Sing-box${NC}      当前: ${G}${sbv}${NC}" >&2
+        _xr_cli status
         local s4c s5c s6c s4r s5r s6r
         s4c=$(_snell_installed_version snell-server);    s4c="${s4c:-未安装}"
         s5c=$(_snell_installed_version snell-server-v5); s5c="${s5c:-未安装}"
@@ -12130,6 +12763,7 @@ update_core_menu() {
         _item "3" "更新 / 安装 Snell v4"
         _item "4" "更新 / 安装 Snell v5"
         _item "5" "更新 / 安装 Snell v6"
+        _item "6" "Xray 版本与独立服务管理"
         _item "0" "返回"
         _line
         local ch; read -rp "  请选择: " ch
@@ -12153,6 +12787,7 @@ update_core_menu() {
             3) if install_snell force; then restart_all_services >/dev/null; _refresh_subscription_files; fi; _pause ;;
             4) if install_snell_v5 force; then restart_all_services >/dev/null; _refresh_subscription_files; fi; _pause ;;
             5) if install_snell_v6 force; then restart_all_services >/dev/null; _refresh_subscription_files; fi; _pause ;;
+            6) _xr_menu ;;
             0) return ;;
             *) _err "无效选择"; sleep 1 ;;
         esac
@@ -13886,11 +14521,13 @@ do_uninstall() {
     _info "删除服务单元..."
     local s
     if [[ "$DISTRO" == "alpine" ]]; then
+        [[ ! -f "$(_xr_unit)" ]] || _xr_remove
         if _openrc_cpu_quota_saved >/dev/null; then rm -f "$SB_CPU_CONF"; fi
         for s in /etc/init.d/vless-*; do
             [[ -f "$s" ]] && { rc-update del "$(basename "$s")" default 2>/dev/null; rm -f "$s"; }
         done
     else
+        [[ ! -f "$(_xr_unit)" ]] || _xr_remove
         systemctl stop 'vless-*' 2>/dev/null
         systemctl disable 'vless-*' 2>/dev/null
         rm -f /etc/systemd/system/vless-*.service
@@ -13924,11 +14561,11 @@ do_uninstall() {
     _ok "卸载完成"
     _line
     echo -e "  ${Y}已保留:${NC}" >&2
-    echo -e "  • 二进制: ${D}sing-box, snell-server*, shadow-tls${NC}" >&2
+    echo -e "  • 二进制: ${D}sing-box, musicbox-xray, snell-server*, shadow-tls${NC}" >&2
     echo -e "  • 证书目录: ${G}$SSL_DIR${NC} ${D}(下次安装可复用)${NC}" >&2
     echo "" >&2
     echo -e "  ${C}如需彻底清理:${NC}" >&2
-    echo -e "  ${G}rm -f /usr/local/bin/{sing-box,snell-server,snell-server-v5,snell-server-v6,shadow-tls}${NC}" >&2
+    echo -e "  ${G}rm -f /usr/local/bin/{sing-box,musicbox-xray,snell-server,snell-server-v5,snell-server-v6,shadow-tls}${NC}" >&2
     echo -e "  ${G}rm -rf ${CFG}${NC}" >&2
     _line
 }
@@ -14193,7 +14830,7 @@ do_list_backup() {  # do_list_backup <archive> [verify-only]
         sed 's/^/  /' "$tmp/pkg/meta.txt" 2>/dev/null
         echo "--- 协议与端口 ---"
         jq -r '
-            [((.singbox // {}) | to_entries[]), ((.snell // {}) | to_entries[])]
+            [((.singbox // {}) | to_entries[]), ((.xray_core // {}) | to_entries[]), ((.snell // {}) | to_entries[])]
             | sort_by(.key)[]
             | "\(.key)\t端口 \([.value[].port] | join(","))\t用户 \([.value[].users // [] | length] | add // 0)"' \
             "$tmp/pkg/etc/db.json"
@@ -14244,7 +14881,7 @@ do_restore() {
     local bk_db="$tmp/pkg/etc/db.json"
     local avail=() ap
     while IFS= read -r ap; do [[ -n "$ap" ]] && avail+=("$ap"); done < <(
-        jq -r '[((.singbox // {}) | keys[]), ((.snell // {}) | keys[])] | sort | .[]' "$bk_db" 2>/dev/null)
+        jq -r '[((.singbox // {}) | keys[]), ((.xray_core // {}) | keys[]), ((.snell // {}) | keys[])] | sort | .[]' "$bk_db" 2>/dev/null)
     if [[ ${#avail[@]} -eq 0 && "$backup_has_realm" != "true" ]]; then
         rm -rf "$tmp"; _err "备份中没有协议或 Realm 配置"; return 1
     elif [[ ${#avail[@]} -eq 0 ]]; then
@@ -14257,7 +14894,7 @@ do_restore() {
         local i=1 pp
         for pp in "${avail[@]}"; do
             printf '    %2d) %-22s %s\n' "$i" "$(get_protocol_name "$pp")" \
-                "$(jq -r --arg p "$pp" '[((.singbox[$p] // []), (.snell[$p] // []))[] | .port] | join(", ") | "端口 " + .' "$bk_db" 2>/dev/null)" >&2
+                "$(jq -r --arg p "$pp" '[((.singbox[$p] // []), (.snell[$p] // []), (.xray_core[$p] // []))[] | .port] | join(", ") | "端口 " + .' "$bk_db" 2>/dev/null)" >&2
             avail_map[$i]="$pp"; ((i++))
         done
         _line
@@ -14305,6 +14942,7 @@ do_restore() {
         jq --argjson keep "$keep_json" '
               .singbox = ((.singbox // {}) | with_entries(select(.key as $k | ($keep | index($k)) != null)))
             | .snell   = ((.snell   // {}) | with_entries(select(.key as $k | ($keep | index($k)) != null)))
+            | .xray_core = ((.xray_core // {}) | with_entries(select(.key as $k | ($keep | index($k)) != null)))
         ' "$bk_db" >"$filtered" 2>/dev/null && jq -e . "$filtered" >/dev/null 2>&1 || {
             rm -rf "$tmp"; _err "过滤协议失败"; return 1; }
         mv "$filtered" "$bk_db"
@@ -14527,6 +15165,7 @@ show_status() {
     local sb_up=false
     [[ -n "$sb" ]] && svc status "$SB_SVC" >/dev/null 2>&1 && sb_up=true
     for proto in $sb; do ((total++)); [[ "$sb_up" == "true" ]] && ((running++)); done
+    for proto in $(get_xray_protocols); do ((total++)); _xr_running && ((running++)); done
     for proto in $(get_snell_protocols); do
         ((total++)); svc status "vless-${proto}" >/dev/null 2>&1 && ((running++))
     done
@@ -16010,7 +16649,7 @@ main_menu() {
         local installed; installed=$(db_all_protocols)
         if [[ -n "$installed" ]]; then
             _item "1" "安装新协议 ${D}(多协议共存)${NC}"
-            _item "2" "内核版本管理 ${D}(Sing-box / Snell)${NC}"
+            _item "2" "内核版本管理 ${D}(Sing-box / Xray / Snell)${NC}"
             _item "3" "卸载指定协议"
             _item "4" "用户管理"
             echo -e "  ${D}───────────────────────────────────────────${NC}" >&2
@@ -16100,6 +16739,9 @@ if [[ "${SONGBOX_SOURCE_ONLY:-0}" == "1" ]]; then
 fi
 
 case "${1:-}" in
+    --xray)
+        check_root; init_db || exit 1
+        shift; _xr_cli "$@"; exit $? ;;
     --check-expire)
         check_root; init_db
         n=$(check_and_disable_expired)
@@ -16109,13 +16751,12 @@ case "${1:-}" in
         check_root; init_db; sync_all_rulesets; reload_config; exit 0 ;;
     --regen-config)
         check_root; init_db
-        gen_hop_nat_script
-        generate_singbox_config && {
-            create_singbox_service
-            svc restart "$SB_SVC" 2>/dev/null
-            _refresh_subscription_files
-        }
-        exit 0 ;;
+        if [[ -n "$(get_singbox_protocols)" ]]; then
+            gen_hop_nat_script
+            generate_singbox_config && create_singbox_service && svc restart "$SB_SVC" || exit 1
+        fi
+        if _xr_has; then _xr_apply "$DB_FILE" start || exit 1; fi
+        generate_sub_files; exit $? ;;
     --show-traffic)
         check_root; init_db; sync_traffic_counters; show_port_traffic; exit 0 ;;
     --cpu-quota)
@@ -16177,7 +16818,11 @@ case "${1:-}" in
 选项:
   --check-expire    检查并禁用过期用户（用于定时任务）
   --sync-ruleset    重新下载 geosite / geoip 规则集并重载配置
-  --regen-config    重新生成 Sing-box 配置并重启服务
+  --regen-config    重新生成已安装的 Sing-box / Xray 配置并重启对应服务
+  --xray status|check|start|stop|restart|logs|nginx
+  --xray cpu N      Xray 独立 CPU 限额，100 为一个核心，0 清除
+  --xray update [版本]   升级独立内核并校验
+  --xray purge      无 Xray 节点后移除专用内核
   --show-traffic    显示端口级流量统计
   --cpu-quota [百分比|0]
                     查看、设置或关闭 Alpine 上的 Sing-box CPU 限额（修改会重启 Sing-box）

@@ -11704,30 +11704,30 @@ install_expire_cron() {
 
 # 已入库的账号变更即使重载失败也应从订阅移除失效凭据。
 _mb_finish_user_change() {
-    local core="$1" failed=0
+    local core="$1" user_apply_rc=0
     if [[ "$core" != xray_core ]] && ! reload_config "$core"; then
         _err "账号信息已保存，服务重载失败，运行中的旧凭据可能仍有效"
-        failed=1
+        user_apply_rc=1
     fi
     _refresh_subscription_files
-    return "$failed"
+    return "$user_apply_rc"
 }
 
 check_and_disable_expired() {
-    local has_sb=0 count=0 failed=0 core proto name exp
+    local has_sb=0 count=0 expiry_rc=0 core proto name exp
     while IFS='|' read -r core proto name exp; do
         [[ -z "$name" ]] && continue
-        db_set_user_enabled "$core" "$proto" "$name" false || { _err "禁用过期用户失败：$name"; failed=1; continue; }
+        db_set_user_enabled "$core" "$proto" "$name" false || { _err "禁用过期用户失败：$name"; expiry_rc=1; continue; }
         [[ "$core" == singbox ]] && has_sb=1
         echo "[$(date '+%F %T')] 禁用过期用户: $name ($proto, 到期 $exp)" >>"$CFG/expire.log"
         ((count++))
     done < <(db_expired_users)
     if [[ "$count" -gt 0 ]]; then
-        if ((has_sb)); then _mb_finish_user_change singbox || failed=1
+        if ((has_sb)); then _mb_finish_user_change singbox || expiry_rc=1
         else _refresh_subscription_files; fi
     fi
     echo "$count"
-    return "$failed"
+    return "$expiry_rc"
 }
 
 manage_users() {

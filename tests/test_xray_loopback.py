@@ -86,11 +86,15 @@ def certificate():
     Path("db/certs").mkdir(parents=True)
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
         "-subj", "/CN=Musicbox local test CA", "-addext", "basicConstraints=critical,CA:TRUE",
+        # Python 3.13+ verifies with VERIFY_X509_STRICT: a CA without keyUsage is rejected.
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
         "-keyout", "ca.key", "-out", "ca.crt", stderr=subprocess.DEVNULL)
     run("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
         "-subj", "/CN=" + SNI, "-keyout", "db/certs/server.key", "-out", "server.csr",
         stderr=subprocess.DEVNULL)
-    Path("extensions").write_text(f"subjectAltName=DNS:{SNI},IP:{HOST}\nextendedKeyUsage=serverAuth\n")
+    Path("extensions").write_text(f"subjectAltName=DNS:{SNI},IP:{HOST}\nextendedKeyUsage=serverAuth\n"
+                                  "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                                  "authorityKeyIdentifier=keyid\n")
     run("openssl", "x509", "-req", "-in", "server.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
         "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "db/certs/server.crt")
 
@@ -100,7 +104,9 @@ def render(tcp, direct, backend, front, bridge):
     active = [{"name": name, "enabled": True, "secret": str(uuid.uuid4()), "routing": policy}
               for name, policy in (("pass", ""), ("deny", "block"))]
     base = dict(nginx=False, sni=SNI, address=HOST, path="/music-test", mode="packet-up", users=active)
-    db = dict(singbox={}, snell={}, xray_routing=dict(port=bridge, password=secrets.token_hex(24)),
+    # The origin lives on loopback, so the default private-network guard must be off here.
+    db = dict(singbox={}, snell={}, routing=dict(block_private=False),
+              xray_routing=dict(port=bridge, password=secrets.token_hex(24)),
               xray_core={
                   "vless-tcp-enc": [dict(base, port=tcp, public_port=tcp, path="", mode="")],
                   "vless-xhttp-enc": [dict(base, port=direct, public_port=direct, mode="auto")],

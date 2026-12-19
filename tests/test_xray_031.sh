@@ -16,7 +16,7 @@ _sb_uses_legacy_domain_strategy(){ return 1; }
 _listen_addr(){ echo 127.0.0.1; }
 svc(){ fail "unexpected service action $*"; }
 init_db || fail init
-[[ "$VERSION" == 0.3.1 ]] || fail version
+[[ "$VERSION" == 0.3.2 ]] || fail version
 id=00000000-0000-4000-8000-000000000007
 XR_ENC=mlkem768x25519plus.native.0rtt.TEST
 XR_DEC=mlkem768x25519plus.native.600s.PRIVATE
@@ -33,6 +33,7 @@ jq -n --arg id "$id" --arg enc "$XR_ENC" --arg dec "$XR_DEC" '
  {singbox:{},snell:{},xray_core:{"vless-xhttp-enc":[$x],"vless-tcp-enc":[($x+{port:32013,nginx:false,public_port:32013,path:"",mode:"",outbound:"direct"})]},
  xray_routing:{port:42111,password:("a"*48)},routing_rules:[{type:"domain",match:"example.org",outbound:"block"}]}' >"$DB_FILE" || fail fixture
 _xr_render >"$tmp/x.json" || fail render
+jq -e 'all(.inbounds[]; .streamSettings.tlsSettings.rejectUnknownSni == true)' "$tmp/x.json" >/dev/null || fail reject-unknown-sni
 generate_singbox_config "$tmp/s.json" || fail generate
 jq -es '
  .[0] as $x|.[1] as $s|$s.inbounds[0] as $b|

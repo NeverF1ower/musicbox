@@ -49,6 +49,17 @@ out=$("$SB" check -c "$OUT" 2>&1) || fail "sing-box rejected the config: $out"
 if grep -qi 'deprecat' <<<"$out"; then fail "deprecation warnings: $out"; fi
 pass "all protocols pass $("$SB" version | head -1) without deprecation warnings"
 
+jq -e '.route.rules[0].action == "sniff" and .route.rules[1] == {ip_is_private:true, action:"reject"}
+       and (.route.rules[2].domain_suffix | index("localhost")) != null and .route.rules[2].action == "reject"' "$OUT" >/dev/null ||
+    fail "private-network guard must follow sniff by default"
+db_set_block_private false >/dev/null || fail "cannot disable the private-network guard"
+generate_singbox_config "$OUT" >/dev/null 2>&1 || fail "config generation without guard failed"
+jq -e '[.route.rules[] | select(.ip_is_private == true)] | length == 0' "$OUT" >/dev/null ||
+    fail "private-network guard still present after it was disabled"
+"$SB" check -c "$OUT" >/dev/null 2>&1 || fail "config without guard rejected"
+db_set_block_private true >/dev/null
+pass "private-network guard is on by default and can be turned off"
+
 jq -e '.log.level == "warn" and (.log.output == null)' "$OUT" >/dev/null ||
     fail "default log must be warn without a file output"
 SONGBOX_SB_LOG_LEVEL=debug generate_singbox_config "$OUT" >/dev/null 2>&1 || fail "debug config failed"

@@ -162,7 +162,9 @@ def make_client(uri):
     args = dict(urllib.parse.parse_qsl(link.query))
     assert link.scheme == "vless" and link.hostname == HOST and args["security"] == "tls"
     assert args["sni"] == SNI and args["flow"] == "xtls-rprx-vision"
-    tls = dict(serverName=args["sni"], fingerprint=args["fp"])
+    # Trust only the disposable CA for this client. Keep hostname verification enabled.
+    tls = dict(serverName=args["sni"], fingerprint=args["fp"], disableSystemRoot=True,
+               certificates=[dict(usage="verify", certificateFile=str(Path("ca.crt").resolve()))])
     stream = dict(network=args["type"], security="tls", tlsSettings=tls)
     if args["type"] == "xhttp":
         tls["alpn"] = args["alpn"].split(",")
@@ -223,6 +225,10 @@ def clients(root, users, cases, target, proxy, sb):
         raise RuntimeError(" | ".join(failures))
     front = cases[-1][1]
     request("xray", front, "deny", "user-block", False)
+    settings = links[(front, users["pass"])]["settings"]
+    settings["id"] = str(uuid.uuid4())
+    request("xray", front, "pass", "invalid-uuid", False)
+    settings["id"] = users["pass"]
     request("xray", front, "pass", "control", True)
     sb.terminate()
     sb.wait(timeout=4)
@@ -275,6 +281,10 @@ http {{
         services.enter_context(service("server", backend, XR, "run", "-c", "server.json"))
         services.enter_context(service("nginx", front, NG, *flags))
         manager_module = manager(root, conf, flags)
+        home = subprocess.check_output(["curl", "-q", "-fsS", "--max-time", "5", "--noproxy", "*",
+                                        "--cacert", "ca.crt", f"https://{HOST}:{front}/"])
+        assert home == b"site-still-here"
+        print("ok - existing HTTPS home page still reachable")
         cases = [("TCP", tcp), ("XHTTP-direct", direct), ("XHTTP-nginx", front)]
         clients(root, users, cases, origin.server_port, proxy, sb)
         manager_module.op = "cleanup"

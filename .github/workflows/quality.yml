@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - "**.sh"
+      - "tests/test_xray_loopback.py"
       - ".github/workflows/quality.yml"
   pull_request:
     paths:
       - "**.sh"
+      - "tests/test_xray_loopback.py"
       - ".github/workflows/quality.yml"
 
 permissions:
@@ -111,3 +113,7 @@ jobs:
         run: |
           bash tests/test_xray_dual.sh
           bash tests/test_xray_031.sh
+      - name: Exercise real TCP, XHTTP, Nginx and authenticated Sing-box routing on loopback
+        env:
+          MB_TOOLS: ${{ runner.temp }}/mb-tools
+        run: /usr/bin/python3 -u tests/test_xray_loopback.py

@@ -84,6 +84,14 @@ assert 'http2 on;' in t and 'proxy_pass https://127.0.0.1:32012;' in t and 'retu
 assert 'musicbox' not in b.read_text()
 m.apply()
 assert t==a.read_text()
+manual=t.replace('proxy_read_timeout 3600s;', 'proxy_read_timeout 12s;')
+assert manual!=t
+a.write_text(manual)
+try: m.apply()
+except RuntimeError as e: assert '手工改动' in str(e)
+else: raise AssertionError('edited managed block overwritten')
+assert a.read_text()==manual
+a.write_text(t)
 m.rows[0]['port']=32019
 def broken(stage,*args):
     if stage=='nginx': raise RuntimeError('simulated failure')
@@ -105,3 +113,72 @@ m.apply()
 assert not site.exists()
 print('ok - exact HTTPS host, unrelated site, idempotence, rollback, standalone, cleanup')
 MB_CHECK
+
+# Work in a disposable database. The service and Nginx stubs below never touch the host.
+(
+    printf '%s\n' '{"singbox":{},"snell":{},"xray_core":{},"routing_rules":[]}' >"$DB_FILE" || fail reset
+    fixture='{"port":31111,"username":"old","password":"OLD","users":[
+       {"name":"off","secret":"DISABLED","enabled":false},
+       {"name":"expired","secret":"EXPIRED","expire_date":"2000-01-01"},
+       {"name":"on","secret":"GOOD","enabled":true}]}'
+    _sb_users socks "$fixture" | jq -e '.==[{"username":"on","password":"GOOD"}]' >/dev/null || fail active-users
+    [[ "$(_instance_user_pairs socks "$fixture")" == "on|GOOD" ]] || fail subscription
+    _sb_users socks '{"username":"old","password":"legacy"}' | jq -e '.[0].password=="legacy"' >/dev/null || fail legacy
+    _db_apply --argjson item "$fixture" '.singbox.socks=[$item]' || fail users-db
+    db_set_user_enabled singbox socks on false || fail disable
+    cfg=$(jq -c '.singbox.socks[0]' "$DB_FILE") || fail fixture
+    [[ -z "$(_instance_user_pairs socks "$cfg")" && -z "$(_primary_secret socks "$cfg")" ]] || fail fallback
+    generate_singbox_config "$tmp/off-sb.json" || fail render-disabled
+    jq -e '.inbounds==[]' "$tmp/off-sb.json" >/dev/null || fail disabled-listener
+    db_set_user_enabled singbox socks on true || fail enable
+    generate_singbox_config "$tmp/on-sb.json" || fail render-enabled
+    jq -e '.inbounds[0].users==[{"username":"on","password":"GOOD"}]' "$tmp/on-sb.json" >/dev/null || fail enabled-listener
+    for who in expired off on; do db_del_user singbox socks "$who" || fail remove-account; done
+    cfg=$(jq -c '.singbox.socks[0]' "$DB_FILE") || fail reread
+    [[ "$(_sb_users socks "$cfg")" == '[]' && -z "$(_instance_user_pairs socks "$cfg")" ]] || fail last-user
+    _sb_inbound socks '{"port":31000,"auth_mode":"noauth"}' test 127.0.0.1 |
+        jq -e 'length==1 and (.[0]|has("users")|not)' >/dev/null || fail explicit-noauth
+    echo 'ok - disabled, expired, legacy, no-auth, last user, server and subscription parity'
+    db_add_routing_rule all direct "" as_is || fail fallback-add
+    db_add_routing_rule custom block example.org as_is || fail custom-add
+    db_add_routing_rule restrict-bt block "" as_is || fail restrict-add
+    jq -e '[.routing_rules[].type]==["custom","restrict-bt","all"]' "$DB_FILE" >/dev/null || fail order-written
+    _db_apply '.routing_rules |= reverse' || fail old-db
+    db_routing_rules | jq -e 'map(.type)==["restrict-bt","custom","all"]' >/dev/null || fail old-order
+    generate_singbox_config "$tmp/order.json" || fail order-config
+    jq -e '[.route.rules[] | select(.domain_suffix==["example.org"] or .network==["tcp","udp"])] |
+        length==2 and .[0].action=="reject" and .[1].outbound=="direct"' "$tmp/order.json" >/dev/null || fail runtime-order
+    echo 'ok - new and old routing rules keep fallback last'
+
+    curl(){ return 1; }
+    mkdir -p "$RULESET_DIR"
+    printf 'SRS-current' >"$RULESET_DIR/geosite-cn.srs"
+    if _ensure_ruleset geosite-cn refresh; then fail download-should-fail; fi
+    [[ "$(cat "$RULESET_DIR/geosite-cn.srs")" == SRS-current ]] || fail lost-cache
+    _mb_proxy_units | grep -Fx 'vless-snell-v5-shadowtls-backend' >/dev/null || fail missing-backend
+    if _mb_proxy_units | grep -F 'vless-*' >/dev/null; then fail wildcard; fi
+    echo 'ok - failed downloads retain cache, named units only'
+
+    get_singbox_protocols(){ echo socks; }
+    gen_hop_nat_script(){ :; }
+    generate_singbox_config(){ :; }
+    create_singbox_service(){ :; }
+    svc(){ [[ "$1" == status && "$2" == "$SB_SVC" ]]; }
+    if reload_config singbox >/dev/null 2>&1; then fail false-restart-success; fi
+
+    site="$tmp/vless-sub.conf"
+    printf 'alias %s/subscription/example/base64;\n' "$CFG" >"$site"
+    cp "$site" "$tmp/original.conf"
+    svc(){ printf '%s\n' "$*" >>"$tmp/services"; [[ "$*" == "status nginx" ]]; }
+    nginx(){ [[ "$*" == '-t' ]] || return 1; }
+    if _mb_apply_site "$site" >/dev/null 2>&1; then fail reload-should-fail; fi
+    cmp -s "$site" "$tmp/original.conf" || fail site-rollback
+    nginx(){ [[ "$*" == '-t' || "$*" == '-s reload' ]]; }
+    _mb_apply_site "$site" || fail site-remove
+    [[ ! -e "$site" ]] || fail site-still-there
+    printf 'server {return 200;}\n' >"$site"
+    if _mb_apply_site "$site" >/dev/null 2>&1; then fail unmanaged-site; fi
+    [[ -s "$site" ]] || fail site-ownership
+    if grep -Ev '^status nginx$' "$tmp/services" >/dev/null; then fail nginx-stop; fi
+    echo 'ok - restart failure, Nginx reload rollback, ownership and no global stop'
+) || exit 1

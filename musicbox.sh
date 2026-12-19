@@ -40,6 +40,10 @@ fi
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
 #
+#  v0.3.1 review1
+#    • 统一用户有效期和禁用状态，兜底分流后置，规则集下载失败时保留缓存
+#    • 订阅与伪装站点支持文件回滚，卸载限定项目服务，保留共用 Nginx
+#
 #  v0.3.1:
 #    • 共用 HTTPS 时自动管理 Nginx 及探测 XHTTP，支持旧实例修复
 #    • Xray 可通过本机认证入口复用 Sing-box 规则、用户和端口出口
@@ -83,7 +87,7 @@ fi
 readonly VERSION="0.3.1"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
-readonly CUSTOM_BUILD="nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
+readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
 
 #───────────────────────────────────────────────────────────────────────────────
 # 脚本更新地址（保留 VLESS_* 环境变量，兼容已安装的旧版本）
@@ -914,14 +918,14 @@ register_protocol() {
     echo "$json" | jq empty 2>/dev/null || { _err "无效的协议配置 JSON"; return 1; }
     if [[ -n "$replace_port" ]]; then
         _db_apply --arg c "$core" --arg p "$proto" --arg port "$replace_port" --argjson cfg "$json" '
-            .[$c][$p] = ((.[$c][$p] // []) | map(if .port == ($port|tonumber) then ($cfg + {users: (.users // [])}) else . end))'
+            .[$c][$p] = ((.[$c][$p] // []) | map(if .port == ($port|tonumber) then ($cfg + {users: (.users // []), users_managed:(.users_managed // false)}) else . end))'
     else
         # 同端口已存在时覆盖并顺带清掉历史重复实例，users 沿用第一条
         _db_apply --arg c "$core" --arg p "$proto" --argjson cfg "$json" '
             ($cfg.port) as $np
             | (.[$c][$p] // []) as $old
-            | ([$old[] | select(.port == $np)][0].users // []) as $u
-            | .[$c][$p] = ([$old[] | select(.port != $np)] + [$cfg + {users: $u}])'
+            | ([$old[] | select(.port == $np)][0] // {}) as $prev
+            | .[$c][$p] = ([$old[] | select(.port != $np)] + [$cfg + {users: ($prev.users // []), users_managed:($prev.users_managed // false)}])'
     fi
 }
 
@@ -1002,7 +1006,11 @@ db_add_user() {  # core proto name secret quotaGB expire_date routing
 
 db_del_user() {
     _db_apply --arg c "$1" --arg p "$2" --arg n "$3" '
-        .[$c][$p] = ((.[$c][$p] // []) | map(.users = ((.users // []) | map(select(.name != $n)))))'
+        .[$c][$p] = ((.[$c][$p] // []) | map(
+            if any(.users[]?; .name == $n) then
+                .users |= map(select(.name != $n)) |
+                if $c == "singbox" and (.users | length)==0 then .users_managed=true else . end
+            else . end))'
 }
 
 db_set_user_field() {  # core proto name field value [json]
@@ -1230,7 +1238,10 @@ declare -A ROUTING_PRESET_GROUP=(
     [ipcheck]="工具"
 )
 
-db_routing_rules() { _db_q '.routing_rules // []'; }
+# 兼容旧库。按原有顺序分组，所有兜底规则始终排在具体匹配之后。
+db_routing_rules() {
+    _db_q '(.routing_rules // []) | map(select(.type != "all")) + map(select(.type == "all"))'
+}
 db_has_routing_rule() {
     local n; n=$(_db_q --arg t "$1" '[.routing_rules[]? | select(.type == $t)] | length')
     [[ "${n:-0}" -gt 0 ]]
@@ -1247,6 +1258,9 @@ db_add_routing_rule() {
 
     _db_apply --arg id "$id" --arg t "$rtype" --arg o "$outbound" --arg m "$match" --arg iv "$ip_version" '
         ({id:$id,type:$t,outbound:$o,match:$m,ip_version:$iv}) as $new |
+        if $t == "restrict-cn" then
+            .routing_rules = ((.routing_rules // []) | map(select(.type != "cn" or .outbound != "direct")))
+        else . end |
         .routing_rules = ((.routing_rules // []) | map(select(.id != $id))) |
         .routing_rules = (
             if $t == "all" then
@@ -1264,7 +1278,8 @@ db_add_routing_rule() {
                  [.routing_rules[] | select(.outbound != "direct" and .type != "custom" and .type != "all")] +
                  (if $o != "direct" then [$new] else [] end) +
                  [.routing_rules[] | select(.type == "all" and .outbound != "direct")])
-            end)'
+            end) |
+        .routing_rules |= (map(select(.type != "all")) + map(select(.type == "all")))'
 }
 
 db_del_routing_rule() {
@@ -2515,14 +2530,14 @@ _install_cert_files() {
     mkdir -p "$SSL_DIR"; chmod 700 "$SSL_DIR"
     local reload
     reload="chmod 600 ${SSL_DIR}/server.key; chmod 644 ${SSL_DIR}/server.crt; \
-if command -v systemctl >/dev/null 2>&1; then systemctl try-restart ${XR_SVC} 2>/dev/null || true; systemctl restart ${SB_SVC} 2>/dev/null || true; \
-elif command -v rc-service >/dev/null 2>&1; then rc-service ${XR_SVC} status >/dev/null 2>&1 && rc-service ${XR_SVC} restart >/dev/null 2>&1 || true; rc-service ${SB_SVC} restart 2>/dev/null || true; fi; \
+if command -v systemctl >/dev/null 2>&1; then systemctl try-restart ${XR_SVC} 2>/dev/null || true; systemctl try-restart ${SB_SVC} 2>/dev/null || true; \
+elif command -v rc-service >/dev/null 2>&1; then rc-service ${XR_SVC} status >/dev/null 2>&1 && rc-service ${XR_SVC} restart >/dev/null 2>&1 || true; rc-service ${SB_SVC} status >/dev/null 2>&1 && rc-service ${SB_SVC} restart 2>/dev/null || true; fi; \
 if command -v nginx >/dev/null 2>&1; then nginx -s reload 2>/dev/null || true; fi"
 
     "$acme" --install-cert -d "$acme_domain" "${eccflag[@]}" \
         --key-file "$SSL_DIR/server.key" \
         --fullchain-file "$SSL_DIR/server.crt" \
-        --reloadcmd "$reload" >/dev/null 2>&1
+        --reloadcmd "$reload" >/dev/null 2>&1 || { _err "acme.sh 证书安装指令失败"; return 1; }
 
     [[ -s "$SSL_DIR/server.crt" && -s "$SSL_DIR/server.key" ]] || {
         _err "证书安装失败（acme.sh --install-cert）"; return 1; }
@@ -3216,10 +3231,10 @@ cert_check_and_renew() {
     local ecc; ecc=$(_meta_get ecc) || ecc=true
     if [[ "$ecc" == "true" ]]; then "$acme" --renew -d "$d" --ecc >>"$CFG/cert.log" 2>&1
     else "$acme" --renew -d "$d" >>"$CFG/cert.log" 2>&1; fi
-    _install_cert_files "$d" "$ecc" >/dev/null 2>&1
+    _install_cert_files "$d" "$ecc" >/dev/null 2>&1 || { echo "续期后证书安装失败"; return 1; }
     days=$(_cert_days_left)
     echo "续期后剩余 ${days} 天"
-    svc restart "$SB_SVC" >/dev/null 2>&1 || true
+    # _install_cert_files 已注册重载指令，避免额外启动已停止的服务。
 }
 
 #═══════════════════════════════════════════════════════════════════════════════
@@ -3385,6 +3400,65 @@ _nginx_conf_dir() {
     if [[ -d /etc/nginx/http.d ]]; then echo "/etc/nginx/http.d"
     else echo "/etc/nginx/conf.d"; fi
 }
+
+# 只替换 musicbox 的站点文件。重载失败时恢复原文件，不停用共用的 Nginx。
+_mb_owned_site() {
+    local file="$1"
+    [[ ! -L "$file" ]] || return 1
+    [[ -e "$file" ]] || return 0
+    [[ -f "$file" ]] || return 1
+    case "${file##*/}" in
+        vless-sub.conf) grep -Fq "alias $CFG/subscription/" "$file" ;;
+        vless-decoy.conf) grep -Fq "root ${SITE_ROOT};" "$file" && grep -Fq "$SSL_DIR/server.crt" "$file" ;;
+        *) return 1 ;;
+    esac
+}
+
+_mb_apply_site() {
+    local file="$1" incoming="${2:-}" saved="" rc=0
+    _mb_owned_site "$file" || { _err "文件不属于 musicbox，已保留 $file"; return 1; }
+    if [[ -f "$file" ]]; then
+        saved=$(mktemp "$CFG/.ng-prev.XXXXXX") || return 1
+        cp -p "$file" "$saved" || { rm -f "$saved"; return 1; }
+    elif [[ -z "$incoming" ]]; then return 0
+    fi
+    if [[ -n "$incoming" ]]; then
+        chmod 600 "$incoming" && mv -f "$incoming" "$file" || rc=1
+    else
+        rm -f "$file" || rc=1
+    fi
+    if ((rc == 0)); then
+        if [[ -f "$CFG/xr-nginx.managed" ]]; then
+            _xr_ng_manage "$DB_FILE" repair || rc=1
+        elif ! check_cmd nginx; then
+            [[ -z "$incoming" ]] || rc=1
+        elif ! nginx -t; then rc=1
+        elif svc status nginx >/dev/null 2>&1; then nginx -s reload || rc=1
+        elif [[ -n "$incoming" ]]; then svc start nginx || rc=1
+        fi
+    fi
+    if ((rc)); then
+        if [[ -n "$saved" ]]; then
+            cp -p "$saved" "$file" || { _err "恢复失败，原站点备份在 $saved"; return 1; }
+        else rm -f "$file" || return 1; fi
+        if svc status nginx >/dev/null 2>&1; then
+            nginx -t && nginx -s reload || _warn "请手动检查 Nginx 运行配置"
+        fi
+        [[ -z "$saved" ]] || rm -f "$saved"
+        _err "站点更新失败，已撤回文件变更"
+        return 1
+    fi
+    [[ -z "$saved" ]] || rm -f "$saved"
+    return 0
+}
+
+_mb_remove_sites() {
+    local name="$1" dir
+    for dir in /etc/nginx/conf.d /etc/nginx/http.d; do
+        _mb_apply_site "$dir/$name" || return 1
+    done
+}
+
 
 decoy_site_port() { [[ -f "$SITE_PORT_FILE" ]] && cat "$SITE_PORT_FILE"; }
 
@@ -3659,15 +3733,19 @@ setup_decoy_site() {
     conf_dir=$(_nginx_conf_dir); mkdir -p "$conf_dir"
     conf="${conf_dir}/${SITE_CONF_NAME}"
 
-    local v6=""
-    _has_ipv6 && v6="    listen [::]:${port} ssl;"
-    cat >"$conf" <<EOF
+    local v6="" next ngver h2dir="    http2 on;" h2opt=""
+    _mb_owned_site "$conf" || { _err "保留来源不明的同名站点 $conf"; return 1; }
+    ngver=$(nginx -v 2>&1 | sed -nE 's@.*nginx/([0-9]+\.[0-9]+\.[0-9]+).*@\1@p')
+    if [[ -z "$ngver" ]] || ! _version_ge "$ngver" 1.25.1; then h2dir=""; h2opt=" http2"; fi
+    _has_ipv6 && v6="    listen [::]:${port} ssl${h2opt};"
+    next=$(mktemp "$conf_dir/.vless-decoy.XXXXXX") || return 1
+    cat >"$next" <<EOF || { rm -f "$next"; return 1; }
 # REALITY 握手目标用的本机 HTTPS 站点（由 musicbox 生成）
 server {
-    listen 127.0.0.1:${port} ssl;
-    listen ${port} ssl;
+    listen 127.0.0.1:${port} ssl${h2opt};
+    listen ${port} ssl${h2opt};
 ${v6}
-    http2 on;
+${h2dir}
     server_name _;
 
     ssl_certificate     ${SSL_DIR}/server.crt;
@@ -3683,19 +3761,8 @@ ${v6}
     location / { try_files \$uri \$uri/ =404; }
 }
 EOF
-    if ! nginx -t >/dev/null 2>&1; then
-        # 老版本 nginx 不认独立的 http2 指令，退回旧写法
-        sed -i 's/^    http2 on;$//' "$conf"
-        sed -i "s/listen ${port} ssl;/listen ${port} ssl http2;/" "$conf"
-        if ! nginx -t >/dev/null 2>&1; then
-            _err "Nginx 配置校验失败"
-            nginx -t 2>&1 | sed 's/^/    /' >&2
-            rm -f "$conf"
-            return 1
-        fi
-    fi
-    svc enable nginx >/dev/null 2>&1
-    svc restart nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1
+    _mb_apply_site "$conf" "$next" >&2 || { rm -f "$next"; return 1; }
+    svc enable nginx >/dev/null 2>&1 || _warn "请检查 Nginx 开机自启"
     allow_port "$port" tcp >/dev/null 2>&1
     echo "$port" >"$SITE_PORT_FILE"
     _ok "本机 HTTPS 伪装站已就绪: 端口 ${port}"
@@ -3703,11 +3770,8 @@ EOF
 }
 
 remove_decoy_site() {
-    local conf_dir; conf_dir=$(_nginx_conf_dir)
-    rm -f "${conf_dir}/${SITE_CONF_NAME}" /etc/nginx/conf.d/${SITE_CONF_NAME} \
-          /etc/nginx/http.d/${SITE_CONF_NAME} 2>/dev/null
+    _mb_remove_sites "$SITE_CONF_NAME" || return 1
     rm -f "$SITE_PORT_FILE"
-    nginx -t >/dev/null 2>&1 && { nginx -s reload >/dev/null 2>&1 || svc restart nginx >/dev/null 2>&1; }
     _ok "已移除本机 HTTPS 伪装站"
 }
 
@@ -4917,20 +4981,19 @@ _ruleset_urls() {  # tag -> 多个候选 URL
 }
 
 _ensure_ruleset() {  # 下载并缓存 .srs，成功返回 0
-    local tag="$1" url magic f
+    local tag="$1" url f tmp
+    [[ "$tag" =~ ^(geosite|geoip)-[a-zA-Z0-9_@!+.-]+$ ]] || return 1
     f="$RULESET_DIR/${tag}.srs"
-    mkdir -p "$RULESET_DIR"
-    if [[ -s "$f" ]] && [[ "$(head -c 3 "$f" 2>/dev/null)" == "SRS" ]]; then return 0; fi
+    mkdir -p "$RULESET_DIR" || return 1
+    if [[ "${2:-}" != refresh && -s "$f" ]] && [[ "$(head -c 3 "$f" 2>/dev/null)" == SRS ]]; then return 0; fi
+    tmp=$(mktemp "$RULESET_DIR/.incoming.XXXXXX") || return 1
     while IFS= read -r url; do
-        [[ -z "$url" ]] && continue
-        if curl -fsSL --connect-timeout 8 --max-time 40 -o "${f}.tmp" "$url" 2>/dev/null; then
-            magic=$(head -c 3 "${f}.tmp" 2>/dev/null)
-            if [[ "$magic" == "SRS" ]]; then
-                mv "${f}.tmp" "$f"; chmod 644 "$f"; return 0
-            fi
-        fi
-        rm -f "${f}.tmp"
+        [[ -n "$url" ]] || continue
+        if curl -fsSL --connect-timeout 8 --max-time 40 -o "$tmp" "$url" 2>/dev/null &&
+           [[ "$(head -c 3 "$tmp" 2>/dev/null)" == SRS ]] && [[ "$(wc -c <"$tmp")" -gt 3 ]] &&
+           chmod 644 "$tmp" && mv -f "$tmp" "$f"; then return 0; fi
     done < <(_ruleset_urls "$tag")
+    rm -f "$tmp"
     return 1
 }
 
@@ -4946,22 +5009,33 @@ geoip-cn"
     _info "同步规则集（首次可能耗时 30-120 秒）..."
     while IFS= read -r tag; do
         [[ -z "$tag" ]] && continue
-        rm -f "$RULESET_DIR/${tag}.srs"
-        if _ensure_ruleset "$tag"; then echo -e "    ${G}✓${NC} $tag" >&2; ((ok++))
+        if _ensure_ruleset "$tag" refresh; then echo -e "    ${G}✓${NC} $tag" >&2; ((ok++))
         else echo -e "    ${R}✗${NC} $tag" >&2; ((fail++)); fi
     done <<<"$tags"
+    if ((fail)); then _warn "成功 $ok 项，失败 $fail 项。下载失败的项目保留原有缓存"; return 1; fi
     _ok "规则集同步完成 (成功 $ok / 失败 $fail)"
 }
 
 #═══════════════════════════════════════════════════════════════════════════════
 # Sing-box 用户数组生成
 #═══════════════════════════════════════════════════════════════════════════════
+# 缺失用户表的历史实例可使用原始凭据。已管理的用户表清空后禁止回退。
+_mb_managed_users() {
+    jq -e '.users_managed==true or ((.users // []) | length > 0)' <<<"$1" >/dev/null
+}
+_mb_active_users() {
+    jq -ce --arg today "$(date +%F)" '[(.users // [])[] |
+        select((.enabled == null or .enabled == true) and
+               ((.expire_date // "") == "" or .expire_date >= $today))]' <<<"$1"
+}
+
 # _sb_users <proto> <instance_json>
 _sb_users() {
     local proto="$1" cfg="$2"
     local raw
-    raw=$(echo "$cfg" | jq -c '[(.users // [])[] | select((.enabled // true) == true)]')
+    raw=$(_mb_active_users "$cfg") || return 1
     if [[ "$raw" == "[]" || -z "$raw" ]]; then
+        if _mb_managed_users "$cfg"; then echo "[]"; return 0; fi
         # 无用户列表 -> 使用实例自身凭证构造回落用户
         # socks / naive 的用户名必须取实例里的 username，否则会变成 "default" 而与客户端不符
         local secret fbname
@@ -5058,7 +5132,13 @@ _sb_inbound_raw() {
     port=$(echo "$cfg" | jq -r '.port')
     sni=$(echo "$cfg" | jq -r '.sni // empty')
     path=$(echo "$cfg" | jq -r '.path // empty')
-    users=$(_sb_users "$proto" "$cfg")
+    users=$(_sb_users "$proto" "$cfg") || return 1
+    if [[ "$users" == "[]" ]] && is_multiuser_protocol "$proto"; then
+        if _mb_managed_users "$cfg"; then echo "[]"; return 0; fi
+        if [[ "$proto" != socks ]] || ! jq -e '.auth_mode=="noauth"' <<<"$cfg" >/dev/null; then
+            _err "协议 $proto 缺少认证信息"; return 1
+        fi
+    fi
 
     case "$proto" in
         vless-reality)
@@ -5485,7 +5565,7 @@ _match_conditions() {
     local avail=() rs
     for rs in "${rulesets[@]}"; do
         if _ensure_ruleset "$rs"; then avail+=("$rs")
-        elif _xr_shared; then _err "共享分流缺少规则集 $rs，保留旧配置"; return 1
+        elif _xr_shared || [[ "${3:-}" == restrict-cn ]]; then _err "缺少规则集 $rs，保留旧配置"; return 1
         else _warn "规则集 $rs 下载失败，已从该规则中忽略"; fi
     done
 
@@ -5523,14 +5603,20 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
 
     #── inbounds ────────────────────────────────────────────────────────────────
     local proto cfg port tag arr pob
+    local inactive_ports=0
     for proto in $protos; do
         while IFS= read -r cfg; do
             [[ -z "$cfg" ]] && continue
             port=$(echo "$cfg" | jq -r '.port')
             tag="${proto}-${port}"
-            arr=$(_sb_inbound "$proto" "$cfg" "$tag" "$listen")
+            arr=$(_sb_inbound "$proto" "$cfg" "$tag" "$listen") || return 1
+            if [[ "$arr" == "[]" ]] && _mb_managed_users "$cfg"; then
+                _info "$proto 端口 $port 无有效用户，已从配置中移除监听"
+                inactive_ports=$((inactive_ports + 1))
+                continue
+            fi
             if [[ -z "$arr" || "$arr" == "[]" ]]; then
-                _warn "协议 $proto (端口 $port) 配置生成失败，已跳过"; continue
+                _err "协议 $proto (端口 $port) 配置生成失败"; return 1
             fi
             inbounds=$(jq -nc --argjson a "$inbounds" --argjson b "$arr" '$a + $b')
             public_tags+=("$tag")
@@ -5542,7 +5628,8 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
         done < <(db_instances singbox "$proto")
     done
     if _xr_shared; then _xr_attach_sb || { _err "无法生成 Xray 分流入口"; return 1; }; fi
-    [[ "$(echo "$inbounds" | jq 'length')" == "0" ]] && { _err "没有有效的 inbound"; return 1; }
+    # 最后一个用户被禁用时也要发布空入站，避免沿用含旧凭据的运行配置。
+    if [[ "$inbounds" == "[]" && "$inactive_ports" == 0 ]]; then _err "没有有效的 inbound"; return 1; fi
 
     #── 多IP 入站副本 ────────────────────────────────────────────────────────────
     local ip_rules_json="" ipin_rules="[]"
@@ -5762,7 +5849,7 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
             all)
                 rule_json=$(jq -nc '{network:["tcp","udp"]}') ;;
             *)
-                conds=$(_match_conditions "$rmatch" "$riv") || return 1
+                conds=$(_match_conditions "$rmatch" "$riv" "$rtype") || return 1
                 if [[ "$conds" == "{}" ]]; then
                     if _xr_shared; then _err "共享分流规则缺少匹配条件"; return 1; fi
                     _warn "规则 ${rtype} 无有效匹配条件，已跳过"; continue
@@ -5888,7 +5975,7 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
             return 1
         fi
     fi
-    mv "${output}.tmp" "$output"
+    mv -f "${output}.tmp" "$output" || { _err "Sing-box 配置写入失败"; return 1; }
     _ok "Sing-box 配置已生成 ($(echo "$protos" | wc -w) 个协议 / $(echo "$inbounds" | jq 'length') 个入站)"
     return 0
 }
@@ -6032,7 +6119,7 @@ _xr_identity_jq() {
     def mbid($port):
         ("mbx:" + ($port|tostring) + ":" + (.name | explode | map(tostring) | join("-")))
         | if length > 240 then error("Xray 用户名太长") else . end;
-    def mbactive: .enabled != false and ((.expire_date // "")=="" or .expire_date >= $today);
+    def mbactive: (.enabled == null or .enabled == true) and ((.expire_date // "")=="" or .expire_date >= $today);
     def mbcheck:
         if (.port|type)=="number" and .port >= 1024 and .port <= 65535 and (.port|floor)==.port and
            (.password | type=="string" and test("^[0-9a-f]{48}$"))
@@ -6100,7 +6187,7 @@ _xr_route_toggle() {
             else
                 for i in {1..20}; do
                     p=$(gen_port) || return 1
-                    if ! is_internal_port_occupied "$p" >/dev/null && ! ss -lnt | grep -qE ":$p[[:space:]]"; then break; fi
+                    if ! is_internal_port_occupied "$p" >/dev/null && ! ss -lnt | grep -E ":${p}[[:space:]]" >/dev/null; then break; fi
                     p=""
                 done
                 [[ -n "$p" ]] || { _err "找不到可用的本机端口"; return 1; }
@@ -6182,7 +6269,7 @@ _xr_apply() (
     trap 'rm -rf -- "$tmp"' EXIT
     if [[ -s "$SB_CONFIG" ]]; then cp -p "$SB_CONFIG" "$tmp/prev" || return 1; fi
     svc status "$SB_SVC" >/dev/null 2>&1 && sbwas=1
-    if [[ -f "$CFG/paused" && "$act" == reload && "$sbwas" == 0 ]]; then active=0; fi
+    if [[ -f "$CFG/paused" && "$act" =~ ^(reload|rollback)$ && "$sbwas" == 0 ]]; then active=0; fi
     if _xr_shared "$next" || jq -e '(.singbox // {})|length>0' "$next" >/dev/null; then
         need=1
         [[ -x "$SB_BIN" ]] || install_singbox || return 1
@@ -6260,9 +6347,22 @@ fcntl.flock(lock, fcntl.LOCK_EX)
 start = '\n# BEGIN musicbox xhttp 031\n'
 end = '\n# END musicbox xhttp 031\n'
 whole = '# Generated by musicbox 031 (XHTTP only)\n'
-pattern = re.compile(re.escape(start) + r'.*?' + re.escape(end), re.S)
+pattern = re.compile(re.escape(start) + r'(.*?)' + re.escape(end), re.S)
+stamp = '# musicbox sha256 '
 def marked(body):
-    return start + body + end
+    return start + stamp + hashlib.sha256(body.encode()).hexdigest() + '\n' + body + end
+
+def unmark(match):
+    value = match.group(1)
+    if value.startswith(stamp):
+        sig, sep, block = value.partition('\n')
+        require(sep and sig == stamp + hashlib.sha256(block.encode('utf8','surrogateescape')).hexdigest(),
+                '托管片段有手工改动，请核对并保留需要的内容')
+    else:
+        # 兼容首版 0.3.1 的无摘要片段。
+        require(value.startswith(('    http2 on;', '    location ^~ ', '        http2')),
+                '无法识别原有反代片段，请先核对')
+    return ''
 
 def require(test, msg):
     if not test:
@@ -6403,7 +6503,7 @@ def plan(dump, modern):
             require(sep and signature=='# '+hashlib.sha256(bodytext.encode()).hexdigest(), '独立站点有手工改动，已保留原文件')
             nextfiles[f] = None
             continue
-        base = pattern.sub('',text)
+        base = pattern.sub(unmark,text)
         require('musicbox xhttp 031' not in base, '托管标记损坏 ' + str(f))
         nextfiles[f] = base
         if not re.search(r'\bserver\s*(?:#[^\n]*\n\s*)?\{',base):
@@ -6508,8 +6608,14 @@ def apply():
     for r in rows:
         validate(r)
     if op=='probe':
+        failed = []
         for stage in ('backend','nginx','public'):
-            verify(stage)
+            try:
+                verify(stage)
+            except Exception as exc:
+                failed.append(str(exc))
+        require(not failed, ' / '.join(failed))
+        print('  已验证 TLS、HTTP/2 和 XHTTP 路径，还需用客户端验证 VLESS 认证和实际出口。',file=sys.stderr)
         return
     if rows:
         verify('backend',3)
@@ -6579,7 +6685,7 @@ MB_NGINX_PY
     [[ $? == 0 ]] || return 1
     if [[ "$after" != "[]" && "$op" != probe ]]; then
         svc enable nginx >/dev/null 2>&1 || _warn "请确认 Nginx 开机自启"
-        _ok "Nginx 本机反代检查通过"
+        _ok "Nginx 本机反代检查通过，VLESS 认证需用客户端验证"
     fi
     return 0
 )
@@ -6755,7 +6861,7 @@ _xr_publish_db() {
         if [[ "$action" == install || "$action" == route || -s "$XR_CONFIG" || -f "$(_xr_unit)" ]]; then
             _xr_apply "$candidate" "${action/route/reload}" || return 1
             if ! mv -f "$candidate" "$DB_FILE"; then
-                _xr_apply "$DB_FILE" start || _err "数据库写入失败，回滚未完成"
+                _xr_apply "$DB_FILE" rollback || _err "数据库写入失败，回滚未完成"
                 return 1
             fi
             return 0
@@ -7011,7 +7117,7 @@ declare -A SNELL_CONF=(
 
 _write_openrc() {  # name desc cmd args [env] [retry] [start_pre_cmd]
     local name="$1" desc="$2" cmd="$3" service_args="$4" env="${5:-}" retry="${6:-0}" pre="${7:-}"
-    cat >"/etc/init.d/${name}" <<EOF
+    cat >"/etc/init.d/${name}" <<EOF || return 1
 #!/sbin/openrc-run
 name="${desc}"
 command="${cmd}"
@@ -7061,7 +7167,7 @@ EOF
 
 _write_systemd() {  # name desc exec [env] [pre]
     local name="$1" desc="$2" exec="$3" env="${4:-}" pre="${5:-}"
-    cat >"/etc/systemd/system/${name}.service" <<EOF
+    cat >"$SYSTEMD_DIR/${name}.service" <<EOF || return 1
 [Unit]
 Description=${desc}
 After=network-online.target nss-lookup.target
@@ -7081,8 +7187,8 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE
 [Install]
 WantedBy=multi-user.target
 EOF
-    _systemd_cpu_attach "$name"
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    _systemd_cpu_attach "$name" || return 1
+    systemctl daemon-reload >/dev/null 2>&1 || return 1
 }
 
 create_singbox_service() {
@@ -7382,7 +7488,11 @@ start_services() {
     done
 
     if _xr_has; then
-        _xr_apply "$DB_FILE" start || failed+=("$XR_SVC")
+        if [[ -f "$CFG/xray.paused" && "${1:-}" != all ]]; then
+            _xr_apply "$DB_FILE" reload || failed+=("$XR_SVC")
+        else
+            _xr_apply "$DB_FILE" start || failed+=("$XR_SVC")
+        fi
     elif [[ -f "$(_xr_unit)" ]]; then
         _xr_remove || failed+=("$XR_SVC")
     fi
@@ -7426,9 +7536,12 @@ reload_config() {
     [[ -z "$sb_protos" ]] && return 0
     gen_hop_nat_script
     if generate_singbox_config; then
-        create_singbox_service
+        create_singbox_service || { _err "写入 Sing-box 服务失败"; return 1; }
         if svc status "$SB_SVC" >/dev/null 2>&1; then
-            svc restart "$SB_SVC" >/dev/null 2>&1 && _ok "Sing-box 已重载" || _err "Sing-box 重启失败"
+            if ! svc restart "$SB_SVC" >/dev/null 2>&1; then
+                _err "Sing-box 重启失败，请检查运行状态与日志"; return 1
+            fi
+            _ok "Sing-box 已重载"
         fi
         return 0
     fi
@@ -7926,33 +8039,27 @@ print_client_snippet() {
 }
 
 # 取协议实例的“主凭证” + 展示名（default 用户或实例自身）
-_primary_secret() {    local proto="$1" cfg="$2" s
-    s=$(echo "$cfg" | jq -r '[(.users // [])[] | select(.enabled != false)][0].secret // empty')
-    [[ -z "$s" ]] && s=$(echo "$cfg" | jq -r '.uuid // .password // .psk // empty')
-    echo "$s"
+_primary_secret() {
+    if _mb_managed_users "$2"; then
+        _mb_active_users "$2" | jq -r '.[0].secret // empty'
+    else
+        jq -r '.uuid // .password // .psk // empty' <<<"$2"
+    fi
 }
 _primary_user_name() {
-    local n; n=$(echo "$2" | jq -r '[(.users // [])[] | select(.enabled != false)][0].name // empty')
-    echo "${n:-default}"
+    _mb_active_users "$2" | jq -r '.[0].name // "default"'
 }
 
 # _instance_user_pairs <proto> <instance_json> -> 逐行 "用户名|凭证"
 # 无 users[] 的实例（如传统 SS、Snell、旧库迁移数据）回落到实例自身凭证，
 # 保证订阅/链接生成不会静默漏掉这些节点。
 _instance_user_pairs() {
-    local proto="$1" cfg="$2" pairs
-    if [[ " $XR_PROTOCOLS " == *" $proto "* ]]; then
-        jq -r --arg today "$(date +%F)" '.users[]? | select(.enabled != false and
-          ((.expire_date // "")=="" or .expire_date >= $today)) | "\(.name)|\(.secret)"' <<<"$cfg"
+    local proto="$1" cfg="$2" users
+    if [[ " $XR_PROTOCOLS " == *" $proto "* ]] || _mb_managed_users "$cfg"; then
+        users=$(_mb_active_users "$cfg") || return 1
+        jq -r '.[] | "\(.name)|\(.secret)"' <<<"$users"
         return $?
     fi
-    pairs=$(echo "$cfg" | jq -r '[(.users // [])[] | select(.enabled != false)] | .[] | "\(.name)|\(.secret)"')
-    if [[ -n "$pairs" ]]; then
-        echo "$pairs"
-        return 0
-    fi
-    # users[] 存在时，全员禁用应输出空订阅，不能回落到实例主凭据。
-    [[ "$(echo "$cfg" | jq '(.users // []) | length')" -gt 0 ]] && return 0
     local sec label
     sec=$(_primary_secret "$proto" "$cfg")
     [[ -z "$sec" ]] && return 1
@@ -8027,8 +8134,7 @@ show_single_protocol_info() {
 
     # 用户与链接
     local users_json cnt_users
-    users_json=$(jq -c --arg c "$core" --arg t "$(date +%F)" '[(.users // [])[] |
-        select(.enabled != false and ($c!="xray_core" or (.expire_date // "")=="" or .expire_date >= $t))]' <<<"$cfg")
+    users_json=$(_mb_active_users "$cfg") || return 1
     cnt_users=$(echo "$users_json" | jq 'length')
     _line
 
@@ -8047,7 +8153,7 @@ show_single_protocol_info() {
             print_client_snippet "$proto" "$cfg" "$addr" "$label" "$secret" "$uname"
             echo "" >&2
         done < <(echo "$users_json" | jq -r '.[] | "\(.name)|\(.secret)"')
-    elif [[ "$core" == xray_core ]]; then
+    elif [[ "$core" == xray_core ]] || _mb_managed_users "$cfg"; then
         _info "暂无启用的用户"
     else
         secret=$(_primary_secret "$proto" "$cfg")
@@ -9120,13 +9226,13 @@ routing_add_rule() {
 
     # 广告屏蔽固定拦截，不问出口
     if [[ "$want_ads" == "true" ]]; then
-        db_add_routing_rule "ads" "block" "" "as_is"
-        _ok "已添加: 广告屏蔽 → 拦截"
+        db_add_routing_rule "ads" "block" "" "as_is" || { _err "广告屏蔽规则未保存"; return 1; }
+        _info "已保存广告屏蔽规则"
     fi
 
     local total=$(( ${#rtypes[@]} + $([[ "$want_custom" == "true" ]] && echo 1 || echo 0) + $([[ "$want_all" == "true" ]] && echo 1 || echo 0) ))
     if [[ "$total" -eq 0 ]]; then
-        [[ "$want_ads" == "true" ]] && { _info "重建配置..."; reload_config; }
+        [[ "$want_ads" == "true" ]] && { _info "重建配置..."; reload_config || return 1; }
         return 0
     fi
 
@@ -9194,9 +9300,8 @@ routing_del_rule() {
     local ch; read -rp "  请选择: " ch
     [[ "$ch" == "0" || -z "$ch" ]] && return
     [[ "$ch" =~ ^[0-9]+$ ]] && (( ch >= 1 && ch <= ${#ids[@]} )) || { _err "无效选择"; return; }
-    db_del_routing_rule "${ids[$((ch-1))]}"
+    db_del_routing_rule "${ids[$((ch-1))]}" && reload_config || { _err "删除或应用规则失败"; return 1; }
     _ok "已删除规则"
-    reload_config
 }
 
 configure_routing_rules() {
@@ -9215,9 +9320,11 @@ configure_routing_rules() {
             1) routing_add_rule; _pause ;;
             2) routing_del_rule; _pause ;;
             3)
-                _ask_yes "确认清空所有分流规则?" && { db_clear_routing_rules; reload_config; _ok "已清空"; }
+                if _ask_yes "确认清空所有分流规则?"; then
+                    if db_clear_routing_rules && reload_config; then _ok "已清空"; else _err "清空或应用规则失败"; fi
+                fi
                 _pause ;;
-            4) sync_all_rulesets; reload_config; _pause ;;
+            4) sync_all_rulesets && reload_config; _pause ;;
             0) return ;;
             *) _err "无效选择"; sleep 1 ;;
         esac
@@ -9464,7 +9571,7 @@ bind_egress_by_ruleset() {
             _ok "自定义[${custom}] → 出口 ${ip}"; ((added++)); }
     fi
     [[ "$added" -eq 0 ]] && { _warn "没有添加任何规则"; return; }
-    reload_config
+    reload_config || return 1
     echo "" >&2
     _ok "已生效。可用「出口绑定自检」验证实际出口 IP"
 }
@@ -9564,9 +9671,9 @@ configure_direct_outbound() {
                 local dc; read -rp "  要删除的编号: " dc
                 [[ "$dc" == "0" || -z "$dc" ]] && continue
                 [[ "$dc" =~ ^[0-9]+$ ]] && (( dc >= 1 && dc <= ${#ids[@]} )) || { _err "无效选择"; _pause; continue; }
-                db_del_routing_rule "${ids[$((dc-1))]}"
-                reload_config
-                _ok "已删除"; _pause ;;
+                if db_del_routing_rule "${ids[$((dc-1))]}" && reload_config; then _ok "已删除"
+                else _err "删除或应用规则失败"; fi
+                _pause ;;
             5)
                 _line
                 _item "1" "AsIs ${D}(默认，不做处理)${NC}"
@@ -9739,26 +9846,28 @@ manage_access_restrictions() {
         case "$ch" in
             1)
                 if [[ "$cn" == "是" ]]; then
-                    db_del_routing_rule "restrict-cn" by_type; _ok "已关闭禁止回国"
+                    if db_del_routing_rule "restrict-cn" by_type && reload_config; then _ok "已关闭禁止回国"
+                    else _err "关闭失败"; fi
                 else
                     # 「CN 直连」排序在 direct 组，优先级高于本 block 规则，两者同时存在时后者永不命中
                     if [[ "$(db_routing_rules | jq -r '[.[] | select(.type == "cn" and .outbound == "direct")] | length')" != "0" ]]; then
                         _warn "已存在「中国大陆(CN) → 直连」规则，它的匹配顺序在前，禁止回国将不会生效"
-                        _ask_yes "是否先删除该直连规则再启用禁止回国?" && db_del_routing_rule "cn" by_type
+                        _ask_yes "是否先删除该直连规则再启用禁止回国?" || continue
                     fi
                     _info "下载 CN 规则集..."
-                    db_add_routing_rule "restrict-cn" "block" "geosite-cn,geoip-cn" "as_is"
-                    _ok "已启用禁止回国"
+                    if db_add_routing_rule "restrict-cn" "block" "geosite-cn,geoip-cn" "as_is" && reload_config; then
+                        _ok "已启用禁止回国"
+                    else _err "禁止回国规则未成功应用"; fi
                 fi
-                reload_config; _pause ;;
+                _pause ;;
             2)
                 if [[ "$bt" == "是" ]]; then
-                    db_del_routing_rule "restrict-bt" by_type; _ok "已关闭禁止 BT/PT"
-                else
-                    db_add_routing_rule "restrict-bt" "block" "" "as_is"
+                    if db_del_routing_rule "restrict-bt" by_type && reload_config; then _ok "已关闭禁止 BT/PT"
+                    else _err "关闭失败"; fi
+                elif db_add_routing_rule "restrict-bt" "block" "" "as_is" && reload_config; then
                     _ok "已启用禁止 BT/PT（通过协议嗅探拦截）"
-                fi
-                reload_config; _pause ;;
+                else _err "禁止 BT/PT 规则未成功应用"; fi
+                _pause ;;
             0) return ;;
             *) _err "无效选择"; sleep 1 ;;
         esac
@@ -11533,10 +11642,10 @@ _add_user() {
     _ask_yes "确认添加?" || return 0
 
     if db_add_user "$core" "$proto" "$name" "$secret" "$quota_gb" "$expire" "$routing"; then
-        _ok "用户 $name 已添加"
+        _info "用户 $name 已写入数据库"
         [[ -n "$expire" ]] && install_expire_cron
-        if [[ "$core" != xray_core ]]; then reload_config "$core"; fi
-        _refresh_subscription_files
+        _mb_finish_user_change "$core" || return 1
+        _ok "用户 $name 已添加"
     else
         _err "添加失败"
     fi
@@ -11593,20 +11702,32 @@ install_expire_cron() {
     _ok "已安装用户到期检查任务 (每天 03:00)"
 }
 
+# 已入库的账号变更即使重载失败也应从订阅移除失效凭据。
+_mb_finish_user_change() {
+    local core="$1" failed=0
+    if [[ "$core" != xray_core ]] && ! reload_config "$core"; then
+        _err "账号信息已保存，服务重载失败，运行中的旧凭据可能仍有效"
+        failed=1
+    fi
+    _refresh_subscription_files
+    return "$failed"
+}
+
 check_and_disable_expired() {
-    local has_sb=0 count=0 line core proto name exp
+    local has_sb=0 count=0 failed=0 core proto name exp
     while IFS='|' read -r core proto name exp; do
         [[ -z "$name" ]] && continue
-        db_set_user_enabled "$core" "$proto" "$name" false || { _err "禁用过期用户失败：$name"; continue; }
+        db_set_user_enabled "$core" "$proto" "$name" false || { _err "禁用过期用户失败：$name"; failed=1; continue; }
         [[ "$core" == singbox ]] && has_sb=1
         echo "[$(date '+%F %T')] 禁用过期用户: $name ($proto, 到期 $exp)" >>"$CFG/expire.log"
         ((count++))
     done < <(db_expired_users)
     if [[ "$count" -gt 0 ]]; then
-        if ((has_sb)); then reload_config singbox; fi
-        _refresh_subscription_files
+        if ((has_sb)); then _mb_finish_user_change singbox || failed=1
+        else _refresh_subscription_files; fi
     fi
     echo "$count"
+    return "$failed"
 }
 
 manage_users() {
@@ -11645,8 +11766,7 @@ manage_users() {
                 if _ask_yes "确认删除用户 $u?"; then
                     db_del_user "$SELECTED_CORE" "$SELECTED_PROTO" "$u"
                     [[ $? == 0 ]] || { _err "删除失败"; _pause; continue; }
-                    _ok "已删除"; if [[ "$SELECTED_CORE" != xray_core ]]; then reload_config "$SELECTED_CORE"; fi
-                    _refresh_subscription_files
+                    _mb_finish_user_change "$SELECTED_CORE" && _ok "已删除"
                 fi
                 _pause ;;
             4)
@@ -11663,11 +11783,14 @@ manage_users() {
                 local u; u=$(_pick_user "$SELECTED_CORE" "$SELECTED_PROTO") || { _pause; continue; }
                 local cur; cur=$(db_get_user_field "$SELECTED_CORE" "$SELECTED_PROTO" "$u" enabled)
                 if [[ "$cur" == "true" ]]; then
-                    db_set_user_enabled "$SELECTED_CORE" "$SELECTED_PROTO" "$u" false || { _err "变更失败"; _pause; continue; }; _ok "$u 已禁用"
+                    db_set_user_enabled "$SELECTED_CORE" "$SELECTED_PROTO" "$u" false || { _err "变更失败"; _pause; continue; }
                 else
-                    db_set_user_enabled "$SELECTED_CORE" "$SELECTED_PROTO" "$u" true || { _err "变更失败"; _pause; continue; }; _ok "$u 已启用"
+                    db_set_user_enabled "$SELECTED_CORE" "$SELECTED_PROTO" "$u" true || { _err "变更失败"; _pause; continue; }
                 fi
-                if [[ "$SELECTED_CORE" != xray_core ]]; then reload_config "$SELECTED_CORE"; fi; _refresh_subscription_files; _pause ;;
+                if _mb_finish_user_change "$SELECTED_CORE"; then
+                    if [[ "$cur" == true ]]; then _ok "$u 已禁用"; else _ok "$u 已启用"; fi
+                fi
+                _pause ;;
             6)
                 _select_protocol_for_users || continue
                 _show_users_list "$SELECTED_CORE" "$SELECTED_PROTO"
@@ -11680,9 +11803,8 @@ manage_users() {
                 else _err "格式无效"; _pause; continue; fi
                 db_set_user_expire "$SELECTED_CORE" "$SELECTED_PROTO" "$u" "$newe"
                 [[ $? == 0 ]] || { _err "设置失败"; _pause; continue; }
-                _refresh_subscription_files
-                _ok "到期日期已设为: ${newe:-永久}"
-                [[ -n "$newe" ]] && install_expire_cron
+                [[ -z "$newe" ]] || install_expire_cron
+                _mb_finish_user_change "$SELECTED_CORE" && _ok "到期日期已设为: ${newe:-永久}"
                 _pause ;;
             7)
                 _select_protocol_for_users || continue
@@ -11693,8 +11815,9 @@ manage_users() {
                 if [[ "$SELECTED_CORE" == xray_core ]] && _ask_yes "恢复为端口及全局规则？"; then r=""
                 else r=$(_select_outbound "选择该用户的出口" "true") || { _info "已取消"; _pause; continue; }; fi
                 db_set_user_routing "$SELECTED_CORE" "$SELECTED_PROTO" "$u" "$r" || { _err "路由保存失败"; _pause; continue; }
-                _ok "$u 出口已设为: $(_outbound_display "${r:-继承}")"
-                if [[ "$SELECTED_CORE" != xray_core ]]; then reload_config; fi
+                if [[ "$SELECTED_CORE" == xray_core ]] || reload_config; then
+                    _ok "$u 出口已设为: $(_outbound_display "${r:-继承}")"
+                fi
                 _pause ;;
             8) _select_protocol_for_users && { _show_user_links "$SELECTED_CORE" "$SELECTED_PROTO"; _pause; } ;;
             9) sync_traffic_counters; show_port_traffic; _pause ;;
@@ -12091,7 +12214,9 @@ generate_sub_files() {
             bridge_mode="skip-ts"
         fi
     fi
-    uuid=$(get_sub_uuid) || return 1
+    if [[ -n "${2:-}" ]]; then
+        uuid="$2"; [[ "$uuid" =~ ^[0-9a-fA-F-]{16,64}$ ]] || return 1
+    else uuid=$(get_sub_uuid) || return 1; fi
     dir="$CFG/subscription/$uuid"
     mkdir -p "$CFG/subscription" "$dir" || { _err "无法创建订阅目录"; return 1; }
     chmod 711 "$CFG/subscription" "$dir" 2>/dev/null
@@ -12127,6 +12252,7 @@ _ensure_sub_nginx_routes() {  # uuid dir
     local uuid="$1" dir="$2" conf bak tmp
     conf="$(_nginx_conf_dir)/vless-sub.conf"
     [[ -f "$conf" ]] && check_cmd nginx || return 0
+    _mb_owned_site "$conf" || { _warn "保留未经确认的站点 $conf"; return 1; }
     grep -q "/sub/${uuid}/surge-vless" "$conf" && return 0
     grep -q "location = /sub/${uuid}/surge " "$conf" || return 0
     bak="${conf}.bak.$$"; tmp="${conf}.new.$$"
@@ -12136,8 +12262,7 @@ _ensure_sub_nginx_routes() {  # uuid dir
         index($0, "location = /sub/" u "/surge ") {
             print "    location = /sub/" u "/surge-vless { alias " d "/surge-vless.conf; default_type text/plain; }"
         }' "$bak" >"$tmp" && mv -f "$tmp" "$conf" || { rm -f "$tmp" "$bak"; return 0; }
-    if nginx -t >/dev/null 2>&1; then
-        nginx -s reload >/dev/null 2>&1 || svc restart nginx >/dev/null 2>&1
+    if nginx -t >/dev/null 2>&1 && { ! svc status nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1; }; then
         rm -f "$bak"
         _info "订阅服务已新增 Surge VLESS 路由: /sub/${uuid}/surge-vless"
     else
@@ -12151,14 +12276,16 @@ _ensure_sub_nginx_routes() {  # uuid dir
 # 刷新失败只告警，不回滚已经成功生效的协议配置。
 _refresh_subscription_files() {
     generate_sub_files && return 0
-    _warn "协议配置已生效，但订阅文件刷新失败；可在 [订阅服务管理] 中重试"
+    _warn "订阅文件刷新失败，请在 [订阅服务管理] 中重试"
     return 0
 }
 
 _write_sub_info() {
-    local u="$1" p="$2" d="$3" https="$4"
-    printf 'sub_uuid=%s\nsub_port=%s\nsub_domain=%s\nsub_https=%s\n' "$u" "$p" "$d" "$https" >"$CFG/sub.info"
-    chmod 600 "$CFG/sub.info"
+    local u="$1" p="$2" d="$3" https="$4" tmp
+    tmp=$(mktemp "$CFG/.sub-info.XXXXXX") || return 1
+    if printf 'sub_uuid=%s\nsub_port=%s\nsub_domain=%s\nsub_https=%s\n' "$u" "$p" "$d" "$https" >"$tmp" &&
+        chmod 600 "$tmp" && mv -f "$tmp" "$CFG/sub.info"; then return 0; fi
+    rm -f "$tmp"; return 1
 }
 _load_sub_info() {
     local line k v
@@ -12194,12 +12321,10 @@ setup_subscription() {
     _line
     install_nginx || { _pause; return 1; }
 
+    local old=""
     if [[ -f "$CFG/sub.info" && -f "$CFG/sub_uuid" ]] &&
        _ask_yes "检测到已有订阅服务，是否重新生成 UUID（旧链接失效）?"; then
-        local old; old=$(get_sub_uuid) || return 1
-        _ts_unpublish || return 1
-        rm -rf "$CFG/subscription/$old" "$CFG/sub_uuid"
-        _ok "订阅 UUID 已重置"
+        old=$(get_sub_uuid) || return 1
     fi
 
     local port def=18443
@@ -12219,9 +12344,13 @@ setup_subscription() {
 
     # 重建站点前撤销旧链接，避免改变域名、切换 HTTP 时继续发布密钥。
     _ts_unpublish || return 1
-    generate_sub_files || return 1
     local uuid dir conf_dir conf
-    uuid=$(get_sub_uuid); dir="$CFG/subscription/$uuid"
+    if [[ -n "$old" ]]; then
+        uuid=$(gen_uuid) || return 1
+        [[ "$uuid" =~ ^[0-9a-fA-F-]{16,64}$ && "$uuid" != "$old" && ! -e "$CFG/subscription/$uuid" ]] || return 1
+    else uuid=$(get_sub_uuid) || return 1; fi
+    generate_sub_files normal "$uuid" || return 1
+    dir="$CFG/subscription/$uuid"
     conf_dir="/etc/nginx/conf.d"; [[ -d /etc/nginx/http.d ]] && conf_dir="/etc/nginx/http.d"
     mkdir -p "$conf_dir" /var/www/html
     conf="$conf_dir/vless-sub.conf"
@@ -12235,15 +12364,14 @@ setup_subscription() {
     ssl_protocols TLSv1.2 TLSv1.3;"
     fi
 
-    local subprev=""
-    if [[ -f "$CFG/xr-nginx.managed" && -f "$conf" ]]; then
-        subprev=$(mktemp "$CFG/.ngsub.XXXXXX") || return 1
-        cp -p "$conf" "$subprev" || return 1
-    fi
-    cat >"$conf" <<EOF
+    local next v6=""
+    _has_ipv6 && v6="    listen [::]:${port}${ssl_l};"
+    next=$(mktemp "$conf_dir/.vless-sub.XXXXXX") || return 1
+    cat >"$next" <<EOF || { rm -f "$next"; return 1; }
+# musicbox subscription
 server {
     listen ${port}${ssl_l};
-    listen [::]:${port}${ssl_l};
+${v6}
     server_name ${domain:-_};
 ${ssl_b}
     root /var/www/html;
@@ -12264,27 +12392,25 @@ EOF
 <p>This site is under maintenance.</p></body></html>
 EOFH
 
-    if [[ -f "$CFG/xr-nginx.managed" ]]; then
-        if ! _xr_ng_manage "$DB_FILE" repair; then
-            if [[ -n "$subprev" ]]; then cp -p "$subprev" "$conf"
-            else rm -f "$conf"; fi
-            nginx -t && nginx -s reload
-            _err "订阅站点与共享反代冲突，已撤回本次站点写入"
-            return 1
-        fi
-        [[ -z "$subprev" ]] || rm -f "$subprev"
+    local pending=""
+    if [[ -n "$old" ]]; then
+        pending=$(mktemp "$CFG/.uuid.XXXXXX") || { rm -f "$next"; return 1; }
+        printf '%s\n' "$uuid" >"$pending" || { rm -f "$next" "$pending"; return 1; }
     fi
-    if nginx -t >/dev/null 2>&1; then
-        svc enable nginx 2>/dev/null
-        svc restart nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1
-        _write_sub_info "$uuid" "$port" "$domain" "$https"
-        _ok "订阅服务已启用"
-        show_sub_links
-    else
-        _err "Nginx 配置错误"; nginx -t 2>&1 | sed 's/^/    /' >&2
-        rm -f "$conf"
+    if ! _mb_apply_site "$conf" "$next"; then
+        rm -f "$next"
+        [[ -z "$pending" ]] || rm -f "$pending"
         return 1
     fi
+    if [[ -n "$pending" ]]; then
+        mv -f "$pending" "$CFG/sub_uuid" || { _err "站点已更新，但 UUID 未写入，请检查 $pending"; return 1; }
+        rm -rf "$CFG/subscription/$old"
+        _ok "订阅 UUID 已重置"
+    fi
+    _write_sub_info "$uuid" "$port" "$domain" "$https" || { _err "站点已更新，订阅信息写入失败"; return 1; }
+    svc enable nginx >/dev/null 2>&1 || _warn "请检查 Nginx 开机自启"
+    _ok "订阅服务已启用"
+    show_sub_links
 }
 
 show_sub_links() {
@@ -12350,23 +12476,8 @@ manage_subscription() {
                 5) set_node_name; _pause ;;
                 4)
                     _ts_unpublish || { _pause; continue; }
-                    if [[ -f "$CFG/xr-nginx.managed" ]]; then
-                        local sf save
-                        sf="$(_nginx_conf_dir)/vless-sub.conf"
-                        if [[ -f "$sf" ]]; then
-                            save=$(mktemp "$CFG/.ngoff.XXXXXX") || continue
-                            cp -p "$sf" "$save" && rm -f "$sf" || continue
-                            if ! _xr_ng_manage "$DB_FILE" repair; then
-                                cp -p "$save" "$sf"; nginx -t && nginx -s reload
-                                _err "无法保留 XHTTP 站点，已取消停用订阅"; _pause; continue
-                            fi
-                            rm -f "$save"
-                        fi
-                    fi
-                    rm -f /etc/nginx/conf.d/vless-sub.conf /etc/nginx/http.d/vless-sub.conf "$CFG/sub.info"
-                    local others; others=$(ls /etc/nginx/conf.d/*.conf /etc/nginx/http.d/*.conf 2>/dev/null | wc -l)
-                    if [[ "$others" -eq 0 && ! -f "$CFG/xr-nginx.managed" ]]; then svc stop nginx 2>/dev/null; _info "Nginx 已停止"
-                    else nginx -s reload >/dev/null 2>&1; fi
+                    _mb_remove_sites vless-sub.conf || { _pause; continue; }
+                    rm -f "$CFG/sub.info" || { _err "无法清理订阅信息"; _pause; continue; }
                     _refresh_subscription_files
                     _ok "订阅服务已停用；本地订阅文件仍会自动维护"; _pause ;;
                 0) return ;;
@@ -12916,16 +13027,27 @@ set_udp_limit_systemd() (
 #   Sing-box / Realm / Snell 统一放进 mbproxy.slice，在 slice 上设 CPUQuota，
 #   限制的是这些服务“合计”能用的 CPU，正好对应 NAT 商家按整机 CPU 判定滥用的规则。
 #───────────────────────────────────────────────────────────────────────────────
+_mb_snell_units() {
+    local proto
+    for proto in $SNELL_PROTOCOLS; do
+        printf '%s\n' "vless-${proto}"
+        if [[ "$proto" == *-shadowtls ]]; then printf '%s\n' "vless-${proto}-backend"; fi
+    done
+}
+_mb_proxy_units() {
+    printf '%s\n' vless-watchdog "$SB_SVC"
+    _mb_snell_units
+}
+
 _systemd_proxy_services() {
-    local p f
+    local p
     echo "$SB_SVC"
     [[ -f "$SYSTEMD_DIR/$XR_SVC.service" ]] && echo "$XR_SVC"
     [[ -f "$SYSTEMD_DIR/$REALM_SVC.service" ]] && echo "$REALM_SVC"
     [[ -f "$SYSTEMD_DIR/$TS_SVC.service" ]] && _ts_owned && echo "$TS_SVC"
-    for f in "$SYSTEMD_DIR"/vless-snell*.service; do
-        [[ -f "$f" ]] || continue
-        p=$(basename "$f" .service); echo "$p"
-    done
+    while IFS= read -r p; do
+        [[ -f "$SYSTEMD_DIR/$p.service" ]] && echo "$p"
+    done < <(_mb_snell_units)
     return 0
 }
 
@@ -12985,8 +13107,11 @@ set_systemd_cpu_quota() (
     done < <(_systemd_proxy_services)
     if [[ "$percent" == 0 ]]; then
         [[ -n "$previous" ]] || { _info "代理服务 CPU 限额未启用"; return 0; }
-        rm -f "$slice" "$SYSTEMD_DIR"/*.service.d/90-musicbox-slice.conf
-        rmdir "$SYSTEMD_DIR"/*.service.d 2>/dev/null
+        rm -f "$slice" || return 1
+        while IFS= read -r s; do
+            rm -f "$SYSTEMD_DIR/$s.service.d/90-musicbox-slice.conf"
+            rmdir "$SYSTEMD_DIR/$s.service.d" 2>/dev/null || :
+        done < <(_systemd_proxy_services)
         systemctl daemon-reload >/dev/null 2>&1
         for s in "${run_svcs[@]}"; do systemctl restart "$s" >/dev/null 2>&1; done
         _ok "已关闭代理服务 CPU 限额"
@@ -13070,7 +13195,7 @@ manage_protocol_services() {
             x|X) _xr_menu ;;
             1) restart_all_services && _ok "所有服务已重启"; _pause ;;
             2) stop_services; touch "$CFG/paused"; _ok "所有服务已停止"; _pause ;;
-            3) start_services && _ok "所有服务已启动"; _pause ;;
+            3) start_services all && _ok "所有服务已启动"; _pause ;;
             4) if _xr_shared; then reload_config && _refresh_subscription_files
                else generate_singbox_config && reload_config singbox && _refresh_subscription_files; fi; _pause ;;
             5)
@@ -15173,44 +15298,49 @@ do_uninstall() {
     _line
     [[ ! -f "$TS_CONF" ]] || _warn "完全卸载也会删除独立 Tsubasa 服务及其密钥，请提前保存客户端文件。"
     _ask_yes "确认卸载所有协议与配置?" || return
+    if [[ -f "$CFG/xr-nginx.managed" ]]; then
+        _xr_ng_manage - cleanup || { _err "Nginx 清理失败，已停止卸载"; return 1; }
+    fi
+    _mb_remove_sites vless-sub.conf && _mb_remove_sites "$SITE_CONF_NAME" || {
+        _err "请先检查 Nginx 站点，未删除服务单元"; return 1; }
     if [[ -f "$TS_CONF" ]]; then
         _ts_owned && _ts_remove_files || { _err "未能安全移除 Tsubasa，取消完全卸载"; return 1; }
     fi
 
-    if [[ "$DISTRO" == alpine ]] && _udp_limit_saved >/dev/null; then
+    if _udp_limit_saved >/dev/null; then
         set_udp_limit 0 0 || return 1
     fi
-    if [[ -f "$CFG/xr-nginx.managed" ]]; then _xr_ng_manage - cleanup || { _err "Nginx 清理失败，已停止卸载"; return 1; }; fi
-    _info "停止所有服务..."
+    _info "停止 musicbox 服务..."
     stop_services
     [[ -x "$REALM_BIN" || -f "$REALM_CONF" ]] && realm_uninstall true
-    svc stop nginx 2>/dev/null
+    rm -f "$SITE_PORT_FILE" 2>/dev/null
 
     if [[ "$(db_get_warp_mode)" != "disabled" ]]; then
         _ask_yes "是否同时卸载 WARP?" && uninstall_warp
     fi
 
     _info "删除服务单元..."
-    local s
-    if [[ "$DISTRO" == "alpine" ]]; then
-        [[ ! -f "$(_xr_unit)" ]] || _xr_remove
-        if _openrc_cpu_quota_saved >/dev/null; then rm -f "$SB_CPU_CONF"; fi
-        for s in /etc/init.d/vless-*; do
-            [[ -f "$s" ]] && { rc-update del "$(basename "$s")" default 2>/dev/null; rm -f "$s"; }
-        done
-    else
-        [[ ! -f "$(_xr_unit)" ]] || _xr_remove
-        systemctl stop 'vless-*' 2>/dev/null
-        systemctl disable 'vless-*' 2>/dev/null
-        rm -f /etc/systemd/system/vless-*.service
-        systemctl daemon-reload
+    local s unit
+    if [[ -f "$(_xr_unit)" ]]; then _xr_remove || return 1; fi
+    if [[ "$DISTRO" == alpine ]] && _openrc_cpu_quota_saved >/dev/null; then rm -f "$SB_CPU_CONF"; fi
+    while IFS= read -r s; do
+        if [[ "$DISTRO" == alpine ]]; then unit="/etc/init.d/$s"
+        else unit="$SYSTEMD_DIR/$s.service"; fi
+        [[ -f "$unit" && ! -L "$unit" ]] || continue
+        if svc status "$s" >/dev/null 2>&1; then
+            svc stop "$s" || { _err "无法停止 $s，取消删除"; return 1; }
+        fi
+        svc disable "$s" >/dev/null 2>&1 || :
+        rm -f "$unit" || return 1
+        if [[ "$DISTRO" != alpine ]]; then
+            rm -f "$unit.d/90-musicbox-slice.conf"
+            rmdir "$unit.d" 2>/dev/null || :
+        fi
+    done < <(_mb_proxy_units)
+    if [[ "$DISTRO" != alpine ]]; then
+        if _systemd_cpu_quota_saved >/dev/null; then rm -f "$SYSTEMD_DIR/$MB_SLICE"; fi
+        systemctl daemon-reload || return 1
     fi
-
-    _info "清理 Nginx 订阅配置与伪装站..."
-    rm -f /etc/nginx/conf.d/vless-sub.conf /etc/nginx/http.d/vless-sub.conf
-    rm -f /etc/nginx/conf.d/vless-decoy.conf /etc/nginx/http.d/vless-decoy.conf
-    rm -f "$SITE_PORT_FILE" 2>/dev/null
-    nginx -t >/dev/null 2>&1 && nginx -s reload >/dev/null 2>&1 || true
 
     _info "清理 iptables 规则..."
     cleanup_hop_nat
@@ -15226,9 +15356,13 @@ do_uninstall() {
     rm -f "$CFG"/*.json "$CFG"/*.conf "$CFG"/*.sh "$CFG"/sub.info "$CFG"/sub_uuid "$CFG"/cache.db 2>/dev/null
     rm -rf "$CFG/subscription" "$RULESET_DIR" 2>/dev/null
 
-    rm -f /usr/local/bin/vless /usr/bin/vless "$SYSTEM_SCRIPT" "$LEGACY_SYSTEM_SCRIPT" 2>/dev/null
-    [[ -L "$SONGBOX_SYSTEM_SCRIPT_OLD" ]] && rm -f "$SONGBOX_SYSTEM_SCRIPT_OLD"
-    [[ -L "$MB_SHORTCUT_DIR/mb" ]] && rm -f "$MB_SHORTCUT_DIR/mb"
+    for s in /usr/local/bin/vless /usr/bin/vless "$MB_SHORTCUT_DIR/mb" "$SONGBOX_SYSTEM_SCRIPT_OLD" "$LEGACY_SYSTEM_SCRIPT"; do
+        [[ -L "$s" ]] || continue
+        case "$(readlink "$s")" in
+            "$SYSTEM_SCRIPT"|"$SONGBOX_SYSTEM_SCRIPT_OLD"|"$LEGACY_SYSTEM_SCRIPT") rm -f "$s" ;;
+        esac
+    done
+    rm -f "$SYSTEM_SCRIPT" "$CFG/paused" "$CFG/xray.paused" "$CFG/xray-nginx.inc" 2>/dev/null
 
     _ok "卸载完成"
     _line
@@ -17415,20 +17549,24 @@ case "${1:-}" in
         check_root; init_db || exit 1
         shift; _xr_cli "$@"; exit $? ;;
     --check-expire)
-        check_root; init_db
-        n=$(check_and_disable_expired)
+        check_root; init_db || exit 1
+        n=$(check_and_disable_expired) || { _err "过期检查未完整生效，请查看日志"; exit 1; }
         echo "已禁用过期用户: $n 个"
         exit 0 ;;
     --sync-ruleset)
-        check_root; init_db; sync_all_rulesets; reload_config; exit 0 ;;
+        check_root; init_db && sync_all_rulesets && reload_config; exit $? ;;
     --regen-config)
-        check_root; init_db
+        check_root; init_db || exit 1
         if _xr_shared && [[ -n "$(get_singbox_protocols)" ]]; then gen_hop_nat_script; fi
         if [[ -n "$(get_singbox_protocols)" ]] && ! _xr_shared; then
             gen_hop_nat_script
-            generate_singbox_config && create_singbox_service && svc restart "$SB_SVC" || exit 1
+            generate_singbox_config && create_singbox_service || exit 1
+            if ! is_paused; then svc restart "$SB_SVC" || exit 1; fi
         fi
-        if _xr_has; then _xr_apply "$DB_FILE" start || exit 1; fi
+        if _xr_has; then
+            if is_paused || [[ -f "$CFG/xray.paused" ]]; then _xr_apply "$DB_FILE" reload || exit 1
+            else _xr_apply "$DB_FILE" start || exit 1; fi
+        fi
         generate_sub_files; exit $? ;;
     --show-traffic)
         check_root; init_db; sync_traffic_counters; show_port_traffic; exit 0 ;;

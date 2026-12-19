@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.0 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.1 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -39,6 +39,10 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.1:
+#    • 共用 HTTPS 时自动管理 Nginx 及探测 XHTTP，支持旧实例修复
+#    • Xray 可通过本机认证入口复用 Sing-box 规则、用户和端口出口
 #
 #  v0.3.0:
 #    • 安装选项 19–21，按需安装 Xray，独立管理和失败回滚
@@ -76,10 +80,10 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.0"
+readonly VERSION="0.3.1"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
-readonly CUSTOM_BUILD="xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
+readonly CUSTOM_BUILD="nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
 
 #───────────────────────────────────────────────────────────────────────────────
 # 脚本更新地址（保留 VLESS_* 环境变量，兼容已安装的旧版本）
@@ -97,7 +101,7 @@ readonly MB_SHORTCUT_DIR="${MUSICBOX_TEST_BIN_DIR:-/usr/local/bin}"
 
 # SONGBOX_CFG_DIR 仅用于隔离测试；正常安装仍沿用旧目录，保证原 VPS 无缝升级。
 readonly CFG="${SONGBOX_CFG_DIR:-/etc/vless-reality}"
-readonly DB_FILE="$CFG/db.json"
+DB_FILE="$CFG/db.json"  # 仅在候选配置渲染的子进程中临时重定向
 readonly DB_LOCK_FILE="$CFG/.db.lock"
 readonly SB_CONFIG="$CFG/singbox.json"
 readonly SB_BIN="${SONGBOX_SB_BIN:-/usr/local/bin/sing-box}"
@@ -801,7 +805,7 @@ _db_apply() {  # _db_apply [jq args...] 'filter'
     tmp=$(mktemp "${DB_FILE}.a.XXXXXX")   || { _db_lock_release; return 1; }
     final=$(mktemp "${DB_FILE}.f.XXXXXX") || { rm -f "$tmp"; _db_lock_release; return 1; }
     if jq "$@" "$DB_FILE" >"$tmp" 2>/dev/null &&
-       jq --arg t "$(_now_iso)" '.meta.updated=$t' "$tmp" >"$final" 2>/dev/null &&
+       jq --arg t "$(_now_iso)" '.meta.updated=$t | if ((.xray_core // {})|length)==0 then del(.xray_routing) else . end' "$tmp" >"$final" 2>/dev/null &&
        chmod 600 "$final" && _xr_publish_db "$final"; then
         rm -f "$tmp"; _db_lock_release; return 0
     fi
@@ -944,6 +948,7 @@ get_xray_protocols() { db_list_protocols xray_core; }
 # 端口是否被脚本内其他协议占用（返回协议名）
 is_internal_port_occupied() {
     local check="$1" exclude_proto="${2:-}" core proto ports
+    [[ "$(_db_q '.xray_routing.port // empty')" == "$check" ]] && { echo Xray-local; return 0; }
     _ts_reserved "$check" && { echo Tsubasa; return 0; }
     for core in singbox snell xray_core; do
         for proto in $(db_list_protocols "$core"); do
@@ -1075,6 +1080,9 @@ db_rename_chain_node() {
         .chain_proxy.nodes = ((.chain_proxy.nodes // []) | map(if .name == $o then .name = $n else . end))
         | .routing_rules = ((.routing_rules // []) | map(if .outbound == ("chain:" + $o) then .outbound = ("chain:" + $n) else . end))
         | .balancer_groups = ((.balancer_groups // []) | map(.nodes = ((.nodes // []) | map(if . == $o then $n else . end))))
+        | .xray_core = ((.xray_core // {}) | with_entries(.value |= map(
+           (if .outbound==("chain:" + $o) then .outbound=("chain:"+$n) else . end)
+           | .users=((.users // []) | map(if .routing==("chain:"+$o) then .routing=("chain:"+$n) else . end)))))
         | (.singbox, .snell) |= with_entries(.value |= map(.users = ((.users // []) | map(
               if .routing == ("chain:" + $o) then .routing = ("chain:" + $n) else . end))))
         | .singbox = ((.singbox // {}) | with_entries(.value |= map(
@@ -5445,6 +5453,9 @@ _collect_needed_outbounds() {
     db_balancer_groups | jq -r '.[] | .nodes[]? | "chain:" + .'
     # 专用出口端口
     db_port_outbounds | cut -d'|' -f3-
+    if _xr_shared; then
+        _db_q '.xray_core[][] | (.outbound // empty), (.users[]? | .routing // empty)' | sed '/^$/d'
+    fi
 }
 
 # _match_conditions <match> <ip_version> -> jq 片段(JSON对象，含 rule_set/domain_suffix/ip_cidr)
@@ -5474,6 +5485,7 @@ _match_conditions() {
     local avail=() rs
     for rs in "${rulesets[@]}"; do
         if _ensure_ruleset "$rs"; then avail+=("$rs")
+        elif _xr_shared; then _err "共享分流缺少规则集 $rs，保留旧配置"; return 1
         else _warn "规则集 $rs 下载失败，已从该规则中忽略"; fi
     done
 
@@ -5496,7 +5508,7 @@ _match_conditions() {
 generate_singbox_config() {  # generate_singbox_config [output_path]
     local output="${1:-$SB_CONFIG}"
     local protos; protos=$(get_singbox_protocols)
-    if [[ -z "$protos" ]]; then
+    if [[ -z "$protos" ]] && ! _xr_shared; then
         [[ "$output" == "$SB_CONFIG" ]] && rm -f "$output" 2>/dev/null
         return 1
     fi
@@ -5529,6 +5541,7 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
             fi
         done < <(db_instances singbox "$proto")
     done
+    if _xr_shared; then _xr_attach_sb || { _err "无法生成 Xray 分流入口"; return 1; }; fi
     [[ "$(echo "$inbounds" | jq 'length')" == "0" ]] && { _err "没有有效的 inbound"; return 1; }
 
     #── 多IP 入站副本 ────────────────────────────────────────────────────────────
@@ -5604,6 +5617,10 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
         # 专用端口与用户级路由引用的绑定出口（不区分 IP 版本，按严格同族生成）
         _db_q '[(.singbox // {})[][]? | (.outbound // ""), (.users[]? | .routing // "")]
                | .[] | select(startswith("bind:")) | "\(ltrimstr("bind:"))|"'
+        if _xr_shared; then
+            _db_q '[.xray_core[][] | (.outbound // ""), (.users[]? | .routing // "")]
+                   | .[] | select(startswith("bind:")) | "\(ltrimstr("bind:"))|"'
+        fi
     } | sort -u)
 
     # 全局直连出口 IP 版本（作用于默认 direct）
@@ -5735,6 +5752,7 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
         if [[ "$rtag" != "__reject__" ]] && \
            ! echo "$outbounds" | jq -e --arg t "$rtag" 'any(.[]; .tag == $t)' >/dev/null && \
            ! echo "$endpoints" | jq -e --arg t "$rtag" 'any(.[]; .tag == $t)' >/dev/null; then
+            if _xr_shared; then _err "共享分流出口 $rob 不可用，拒绝应用不完整的规则"; return 1; fi
             _warn "规则 ${rtype} 的出站 ${rob} 不可用，已跳过"; continue
         fi
 
@@ -5744,8 +5762,9 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
             all)
                 rule_json=$(jq -nc '{network:["tcp","udp"]}') ;;
             *)
-                conds=$(_match_conditions "$rmatch" "$riv")
+                conds=$(_match_conditions "$rmatch" "$riv") || return 1
                 if [[ "$conds" == "{}" ]]; then
+                    if _xr_shared; then _err "共享分流规则缺少匹配条件"; return 1; fi
                     _warn "规则 ${rtype} 无有效匹配条件，已跳过"; continue
                 fi
                 rule_json="$conds" ;;
@@ -5811,6 +5830,7 @@ generate_singbox_config() {  # generate_singbox_config [output_path]
     # 组装顺序: sniff → 专用端口 → 多IP → 用户级 → 全局分流
     rules=$(jq -nc --argjson a "$rules" --argjson p "$port_rules" --argjson g "$global_rules" \
         '$a[0:1] + $p + $a[1:] + $g')
+    if _xr_shared; then _xr_sb_policies || return 1; fi
 
     # rule_set 定义
     local tags tg
@@ -5998,11 +6018,578 @@ _xr_keys() {
 }
 
 # 不回落到实例 uuid。所有用户被禁用时，保留空用户组以拒绝已撤销的凭据。
+# Shared routing uses one private, authenticated SOCKS inbound in the normal
+# Sing-box service. Each active (instance,user) has a distinct non-secret
+# routing identity. Keys never enter published subscriptions.
+_xr_shared() {
+    jq -e '.xray_routing != null and ((.xray_core // {})|length > 0)' "${1:-$DB_FILE}" >/dev/null 2>&1
+}
+_xr_has_bridge_file() {
+    [[ -s "$SB_CONFIG" ]] && jq -e 'any(.inbounds[]?; .tag=="mb-xray-local")' "$SB_CONFIG" >/dev/null 2>&1
+}
+_xr_identity_jq() {
+    cat <<'MB_USER_JQ'
+    def mbid($port):
+        ("mbx:" + ($port|tostring) + ":" + (.name | explode | map(tostring) | join("-")))
+        | if length > 240 then error("Xray 用户名太长") else . end;
+    def mbactive: .enabled != false and ((.expire_date // "")=="" or .expire_date >= $today);
+    def mbcheck:
+        if (.port|type)=="number" and .port >= 1024 and .port <= 65535 and (.port|floor)==.port and
+           (.password | type=="string" and test("^[0-9a-f]{48}$"))
+        then . else error("Xray 本机分流参数无效") end;
+MB_USER_JQ
+}
+_xr_accounts() {
+    jq -ce --arg today "$(date +%F)" "$(_xr_identity_jq)"'
+        .xray_routing as $b | ($b|mbcheck) as $c |
+        [ .xray_core[][] | . as $i | .users[] | select(mbactive)
+          | {username:mbid($i.port),password:$c.password,
+             policy:(if ($i.outbound // "")!="" then $i.outbound else (.routing // "") end)} ]
+        | if (length != (map(.username)|unique|length)) then error("Xray 分流用户重复")
+          elif length==0 then [{username:"mbx:disabled",password:$c.password,policy:"block"}]
+          else . end' "$DB_FILE"
+}
+
+# Run inside generate_singbox_config to reuse the original outbound builders.
+_xr_attach_sb() {
+    local accounts port
+    accounts=$(_xr_accounts) || return 1
+    port=$(_db_q '.xray_routing.port') || return 1
+    inbounds=$(printf '%s\n%s\n' "$inbounds" "$accounts" | jq -ecs --argjson port "$port" '
+      if any(.[0][]; .listen_port==$port) then error("本机分流端口冲突") else
+      .[0]+[{type:"socks",tag:"mb-xray-local",listen:"127.0.0.1",listen_port:$port,
+             users:(.[1]|map({username,password}))}] end') || return 1
+}
+
+_xr_sb_policies() {
+    local accounts line u policy dest ruleset
+    accounts=$(_xr_accounts) || return 1
+    ruleset=$(jq -nc --argjson r "$restrict_rules" '
+        [$r[] | .inbound=["mb-xray-local"]]') || return 1
+    while IFS='|' read -r u policy; do
+        [[ -n "$u" && -n "$policy" ]] || continue
+        dest=$(_rule_outbound_tag "$policy" as_is)
+        if [[ "$dest" != __reject__ ]] &&
+           ! printf '%s\n%s\n' "$outbounds" "$endpoints" | jq -es --arg t "$dest" 'any(.[][]; .tag==$t)' >/dev/null; then
+            _warn "Xray 指定出口 $policy 不可用，拒绝该用户的流量"
+            dest=__reject__
+        fi
+        ruleset=$(jq -nc --argjson a "$ruleset" --arg u "$u" --arg t "$dest" '
+            $a + [({inbound:["mb-xray-local"],auth_user:[$u]} +
+                (if $t=="__reject__" then {action:"reject"} else {outbound:$t} end))]') || return 1
+    done < <(jq -r '.[]|select(.policy!="")|"\(.username)|\(.policy)"' <<<"$accounts")
+    rules=$(jq -nc --argjson a "$rules" --argjson r "$ruleset" '$a[0:1]+$r+$a[1:]') || return 1
+}
+
+_xr_route_status() {
+    if _xr_shared; then
+        _info "Xray 分流已启用，Sing-box 本机入口 127.0.0.1:$(_db_q '.xray_routing.port')"
+        svc status "$SB_SVC" >/dev/null 2>&1 || _warn "Sing-box 未运行，Xray 不会自动切回直连"
+    else
+        _info "Xray 使用独立直连出口"
+    fi
+}
+
+_xr_route_toggle() {
+    local action="${1:-status}" p k i XR_DB_ACTION=route
+    case "$action" in
+        on)
+            _xr_has || { _err "请先安装 Xray 节点"; return 1; }
+            if _xr_shared; then
+                _xr_apply "$DB_FILE" reload || return 1
+            else
+                for i in {1..20}; do
+                    p=$(gen_port) || return 1
+                    if ! is_internal_port_occupied "$p" >/dev/null && ! ss -lnt | grep -qE ":$p[[:space:]]"; then break; fi
+                    p=""
+                done
+                [[ -n "$p" ]] || { _err "找不到可用的本机端口"; return 1; }
+                k=$(openssl rand -hex 24) || return 1
+                [[ "$k" =~ ^[0-9a-f]{48}$ ]] || return 1
+                _db_apply --argjson p "$p" --rawfile pass <(printf '%s' "$k") '
+                  .xray_routing //= {port:$p,password:$pass}' || return 1
+            fi ;;
+        off)
+            _db_apply 'del(.xray_routing)' || return 1 ;;
+        status) ;;
+        *) _err "使用 mb --xray routing on|off|status"; return 1 ;;
+    esac
+    _xr_route_status
+}
+
+_xr_outlet() {
+    local port="${1:-}" ob="${2:-}"
+    _xr_shared || { _err "请先开启 Xray 分流"; return 1; }
+    _is_valid_port "$port" || return 1
+    case "$ob" in
+        inherit) ob="" ;;
+        direct|warp|block|chain:?*|balancer:?*|bind:?*) ;;
+        *) _err "出口可用 inherit/direct/warp/block/chain:名称/balancer:名称/bind:IP"; return 1 ;;
+    esac
+    [[ "$ob" != *"|"* && "$ob" != *$'\n'* ]] || return 1
+    _db_apply --arg p "$port" --arg o "$ob" '
+      if any(.xray_core[][]; (.port|tostring)==$p) then
+        .xray_core[][] |= (if (.port|tostring)==$p then
+            if $o=="" then del(.outbound) else .outbound=$o end else . end)
+      else error("未知 Xray 端口") end' || { _err "Xray 端口绑定失败"; return 1; }
+    _ok "Xray :$port 已更新出口"
+}
+
+_xr_route_menu() {
+    local n p ob
+    _xr_route_status
+    _item 1 "开启或同步共享分流（首次会启动或重载 Sing-box）"
+    _item 2 "关闭分流，所有 Xray 节点恢复独立直连"
+    _item 3 "指定 Xray 端口出口"
+    _item 4 "解除端口绑定，恢复用户及全局规则"
+    _item 0 "返回"
+    read -rp "  请选择: " n || return 1
+    case "$n" in
+        1) _xr_route_toggle on ;;
+        2) _xr_route_toggle off ;;
+        3|4)
+            _db_q '.xray_core|to_entries[]|.key as $p|.value[]|"\($p) :\(.port)  \(.outbound // "继承")"' >&2
+            read -rp "  Xray 本机端口: " p || return
+            if [[ "$n" == 4 ]]; then ob=inherit
+            else ob=$(_select_outbound "选择固定出口" true) || return; fi
+            _xr_outlet "$p" "$ob" ;;
+    esac
+}
+
+# Stage the bridge against the candidate DB before switching Xray. The
+# database variable here is local to a subshell, never changed in the caller.
+_xr_build_sb() (
+    local DB_FILE="$1"
+    generate_singbox_config "$2"
+)
+_xr_wait_sb() {
+    local n p
+    p=$(jq -r '.inbounds[] | select(.tag=="mb-xray-local") | .listen_port' "$SB_CONFIG")
+    for n in {1..12}; do
+        sleep 0.25
+        svc status "$SB_SVC" >/dev/null 2>&1 || continue
+        if [[ -z "$p" ]] || ss -lnt 2>/dev/null | awk -v p="$p" '$4=="127.0.0.1:"p{ok=1} END{exit !ok}'; then return 0; fi
+    done
+    return 1
+}
+
+_xr_apply() (
+    local next="${1:-$DB_FILE}" act="${2:-reload}" tmp sbwas=0 change=0 need=0 active=1
+    if ! _xr_shared "$next" && ! _xr_has_bridge_file; then
+        _xr_apply_core "$next" "$act"; return $?
+    fi
+    tmp=$(mktemp -d "$CFG/.route.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    if [[ -s "$SB_CONFIG" ]]; then cp -p "$SB_CONFIG" "$tmp/prev" || return 1; fi
+    svc status "$SB_SVC" >/dev/null 2>&1 && sbwas=1
+    if [[ -f "$CFG/paused" && "$act" == reload && "$sbwas" == 0 ]]; then active=0; fi
+    if _xr_shared "$next" || jq -e '(.singbox // {})|length>0' "$next" >/dev/null; then
+        need=1
+        [[ -x "$SB_BIN" ]] || install_singbox || return 1
+        _xr_build_sb "$next" "$tmp/next" || return 1
+    fi
+    if ((need)); then
+        if ! cmp -s "$tmp/next" "$SB_CONFIG" || ((active && !sbwas)); then
+            mv -f "$tmp/next" "$SB_CONFIG" || return 1
+            change=1
+            if ((active)); then
+                if ! { create_singbox_service && svc enable "$SB_SVC" >/dev/null 2>&1 &&
+                       svc restart "$SB_SVC" >/dev/null 2>&1 && _xr_wait_sb; }; then
+                    change=2
+                    _err "Sing-box 共享分流入口未就绪"
+                fi
+            fi
+        fi
+    fi
+    if ((change != 2)) && _xr_apply_core "$next" "$act"; then
+        if ((!need)); then
+            svc stop "$SB_SVC" >/dev/null 2>&1 || :
+            svc disable "$SB_SVC" >/dev/null 2>&1 || :
+            rm -f "$SB_CONFIG"
+        fi
+        return 0
+    fi
+    if ((change)); then
+        if [[ -s "$tmp/prev" ]]; then mv -f "$tmp/prev" "$SB_CONFIG" || return 1
+        else rm -f "$SB_CONFIG"; fi
+        if ((sbwas)); then svc restart "$SB_SVC" >/dev/null 2>&1 || _err "Sing-box 旧配置重启失败"
+        else
+            svc stop "$SB_SVC" >/dev/null 2>&1 || :
+            [[ -s "$SB_CONFIG" ]] || svc disable "$SB_SVC" >/dev/null 2>&1 || :
+        fi
+    fi
+    _err "共享分流应用失败，已尝试恢复旧配置"; return 1
+)
+
+# v0.3.1. Only sites with an explicit nginx=true participate. No credentials
+# are passed on the command line. The legacy .inc remains a manual preview.
+_xr_ng_rows() {
+    jq -c '[.xray_core // {} | .[][] | select(.nginx==true)
+      | {sni,address,path,port,public_port,nginx_port:(.nginx_port // .public_port)}]
+      | sort_by(.sni,.nginx_port,.path)' "$1"
+}
+
+_xr_ng_manage() (
+    local db="$1" op="$2" before="[]" after="[]" live=0 v6=0
+    [[ "$db" == - ]] || after=$(_xr_ng_rows "$db") || return 1
+    [[ ! -s "$DB_FILE" ]] || before=$(_xr_ng_rows "$DB_FILE") || return 1
+    if [[ "$op" =~ ^(probe|repair)$ && "$after" == "[]" ]]; then _err "没有共用 HTTPS 的 XHTTP 节点"; return 1; fi
+    if [[ "$after" == "[]" && ! -e "$CFG/xr-nginx.managed" ]]; then return 0; fi
+    if [[ "$op" == reload && "$before" == "$after" ]]; then return 0; fi
+    if [[ "$op" == install && "$before" == "$after" && "${XR_NG_FORCE:-0}" != 1 ]]; then return 0; fi
+    if [[ "$op" != probe && "$after" != "[]" ]]; then
+        check_cmd python3 || _mb_pkg_install python3 || { _err "自动配置需要 Python 3"; return 1; }
+        check_cmd nginx || _mb_pkg_install nginx || { _err "请安装 Nginx"; return 1; }
+    fi
+    check_cmd nginx && check_cmd python3 || { _err "需要 nginx 和 python3"; return 1; }
+    svc status nginx && live=1
+    _has_ipv6 && v6=1
+    export MB_NG_ROWS="$after"
+    python3 -I - "$op" "$CFG" "$SSL_DIR" "$DISTRO" "$live" "$v6" <<'MB_NGINX_PY'
+import collections, fcntl, hashlib, http.client, json, os, pathlib, re
+import shutil, signal, socket, ssl, subprocess, sys, tempfile, time
+
+P = pathlib.Path
+op, cfg, cert, distro, running, v6 = sys.argv[1:]
+cfg, cert = P(cfg), P(cert)
+root = P('/etc/nginx')
+managed = cfg / 'xr-nginx.managed'
+rows = json.loads(os.environ.pop('MB_NG_ROWS'))
+lock = (cfg / '.xr-nginx.lock').open('a')
+fcntl.flock(lock, fcntl.LOCK_EX)
+start = '\n# BEGIN musicbox xhttp 031\n'
+end = '\n# END musicbox xhttp 031\n'
+whole = '# Generated by musicbox 031 (XHTTP only)\n'
+pattern = re.compile(re.escape(start) + r'.*?' + re.escape(end), re.S)
+def marked(body):
+    return start + body + end
+
+def require(test, msg):
+    if not test:
+        raise RuntimeError(msg)
+
+def run(*argv):
+    r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+    err = r.stderr.decode('utf8','replace')
+    require(not r.returncode, ' '.join(argv[:2]) + ' 失败 ' + err[-500:])
+    require(argv[:2]==('nginx','-T') or 'conflicting server name' not in err, 'Nginx 存在同名站点，请先消除冲突')
+    return r.stdout.decode('utf8','surrogateescape')
+
+def svc(action):
+    if distro == 'alpine':
+        run('rc-service', 'nginx', action)
+    else:
+        run('systemctl', action, 'nginx')
+
+def validate(r):
+    for k in ('port','nginx_port','public_port'):
+        require(type(r[k]) is int and 0 < r[k] < 65536, '端口无效')
+    require(r['port'] != r['nginx_port'], 'Nginx 监听端口和 Xray 回环端口不能相同')
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', r['sni']), 'SNI 无效')
+    require(re.fullmatch(r'/[a-zA-Z0-9_-][a-zA-Z0-9_/-]*', r['path']) and
+            '//' not in r['path'] and not re.match(r'^/sub(?:/|$)', r['path']), 'XHTTP 路径无效')
+    require(re.fullmatch(r'[a-zA-Z0-9.:-]+', r['address']), '连接地址无效')
+
+# Verify TLS/SNI, the actual XHTTP handler, and H2 on the front end.
+# Xray 26.11.9 returns X-Padding and 200 for a CORS preflight on a valid
+# XHTTP path. Ordinary HTML/404 and TLS-only success do not count.
+def probe(r, layer):
+    host = r['sni']
+    addr = r['address'].strip('[]') if layer == 'public' else '127.0.0.1'
+    port = r[{'public':'public_port','nginx':'nginx_port','backend':'port'}[layer]]
+    def connect(alpn):
+        ctx = ssl.create_default_context()
+        ctx.set_alpn_protocols([alpn])
+        sock = socket.create_connection((addr, port), timeout=4)
+        try:
+            return ctx.wrap_socket(sock, server_hostname=host)
+        except BaseException:
+            sock.close()
+            raise
+    if layer != 'backend':
+        with connect('h2') as conn:
+            require(conn.selected_alpn_protocol() == 'h2', '未协商 HTTP/2')
+    with connect('http/1.1') as conn:
+        req = ('OPTIONS ' + r['path'].rstrip('/') + '/ HTTP/1.1\r\nHost: ' + host +
+               '\r\nOrigin: https://' + host +
+               '\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n')
+        conn.sendall(req.encode('ascii'))
+        resp = http.client.HTTPResponse(conn)
+        resp.begin()
+        require(resp.status == 200 and resp.getheader('X-Padding'),
+                'HTTP %d，未匹配 XHTTP 响应，请检查路径、Host 或回源' % resp.status)
+        resp.close()
+    print('  ✓ %s %s:%d  TLS + XHTTP' % (layer,host,port), file=sys.stderr)
+
+def verify(layer, attempts=1):
+    failures = []
+    for r in rows:
+        for n in range(attempts):
+            try:
+                probe(r, layer)
+                break
+            except Exception as e:
+                if n+1 == attempts:
+                    failures.append('%s %s (%s)' % (layer, r['sni'], str(e)[:220]))
+                else:
+                    time.sleep(0.55)
+    require(not failures, ' / '.join(failures))
+
+# Tokenize declarations, skipping comments, quotes, variables and nested
+# blocks. Never select a site by a substring of its filename or server_name.
+tokens = re.compile(r'''#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\.|[{};]|(?:\$\{[^}]+\}|\\.|[^\s#{};'"])+''')
+def parse(text):
+    blocks, stack, args = [], [], []
+    for m in tokens.finditer(text):
+        tok = m.group()
+        if tok.startswith('#'):
+            continue
+        if tok == '{':
+            if stack and args and args[0] == 'location':
+                stack[-1]['locations'].append(args[-1])
+            stack.append(dict(head=args, directives=[], locations=[]))
+            args = []
+        elif tok == '}':
+            require(stack and not args, '站点块过于复杂，取消自动编辑')
+            item = stack.pop()
+            if item['head'] == ['server'] and (not stack or stack[-1]['head'] == ['http']):
+                item['pos'] = m.start()
+                blocks.append(item)
+            args = []
+        elif tok == ';':
+            if stack and args:
+                stack[-1]['directives'].append((args,m.start()))
+            args = []
+        else:
+            args.append(tok.strip("'\""))
+    require(not stack, 'Nginx 花括号未配对')
+    return blocks
+
+def location(r,ca):
+    return """    location ^~ %s/ {
+        proxy_pass https://127.0.0.1:%d;
+        proxy_ssl_server_name on;
+        proxy_ssl_name %s;
+        proxy_ssl_trusted_certificate %s;
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 4;
+        proxy_set_header Host %s;
+        proxy_set_header Connection "";
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_cache off;
+        client_max_body_size 4m;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }""" % (r['path'].rstrip('/'), r['port'], r['sni'], ca, r['sni'])
+
+def plan(dump, modern):
+    previous, nextfiles, sites, groups = {}, {}, [], collections.defaultdict(list)
+    paths = re.findall(r'^# configuration file (/.+):$',dump,re.M)
+    require(paths, '无法读取 nginx -T 中的站点')
+    for name in paths:
+        f = P(name).resolve()
+        if f in previous or root.resolve() not in f.parents or not f.is_file():
+            continue
+        body = f.read_bytes()
+        if b'server' not in body and b'musicbox xhttp 031' not in body and not body.startswith(whole.encode()):
+            continue
+        text = body.decode('utf8','surrogateescape')
+        previous[f] = text
+        if text.startswith(whole):
+            require(f.name == 'musicbox-xhttp.conf', '独立站点文件已改名，请先核对')
+            signature, sep, bodytext = text[len(whole):].partition('\n')
+            require(sep and signature=='# '+hashlib.sha256(bodytext.encode()).hexdigest(), '独立站点有手工改动，已保留原文件')
+            nextfiles[f] = None
+            continue
+        base = pattern.sub('',text)
+        require('musicbox xhttp 031' not in base, '托管标记损坏 ' + str(f))
+        nextfiles[f] = base
+        if not re.search(r'\bserver\s*(?:#[^\n]*\n\s*)?\{',base):
+            continue
+        for s in parse(base):
+            s['file'] = f
+            s['names'] = [n.lower() for a,_ in s['directives'] if a[0]=='server_name' for n in a[1:]]
+            s['listen'] = [(a,i) for a,i in s['directives'] if a[0]=='listen' and len(a)>1]
+            sites.append(s)
+    ca = next((x for x in ['/etc/ssl/certs/ca-certificates.crt','/etc/pki/tls/certs/ca-bundle.crt','/etc/ssl/cert.pem'] if P(x).is_file()),None)
+    require(not rows or ca, '缺少 CA 根证书包')
+    for r in rows:
+        groups[(r['sni'].lower(),r['nginx_port'])].append(r)
+    edits = collections.defaultdict(list)
+    standalone, used = [], set()
+    for (name,port), entries in groups.items():
+        p = str(port)
+        matches = []
+        for s in sites:
+            if name not in s['names']:
+                continue
+            ls = [(a,j) for a,j in s['listen'] if a[1].rsplit(':',1)[-1] == p and 'quic' not in a]
+            if ls:
+                require(all('ssl' in a for a,_ in ls), '同名端口不是 HTTPS 站点')
+                matches.append((s,ls))
+        require(len(matches)<=1, '同域名和端口匹配多个 server，未修改')
+        paths_in_site = [r['path'].rstrip('/')+'/' for r in entries]
+        require(all(sum(a.startswith(b) for b in paths_in_site)==1 for a in paths_in_site), 'XHTTP 路径重复或相互覆盖')
+        locs = '\n'.join(location(r,ca) for r in entries)
+        if matches:
+            s,ls = matches[0]
+            f,pos = s['file'],s['pos']
+            require((f,pos) not in used, '同一 server 对应多个 XHTTP 域名，请拆分站点')
+            used.add((f,pos))
+            require(not any(b.rstrip('/')+'/'==a or b.startswith(a) for b in s['locations'] for a in paths_in_site), '已有同路径的手动 location，保留原文件')
+            require(not any('xray-nginx.inc' in ' '.join(a) for a,_ in s['directives']), '已有手动 include，请先备份并移除旧 include')
+            flags = [a[1:] for a,_ in s['directives'] if a[0]=='http2']
+            require(['off'] not in flags,'站点显式禁用 HTTP/2，未自动覆盖')
+            if modern and not flags and not all('http2' in a for a,_ in ls):
+                locs = '    http2 on;\n'+locs
+            if not modern:
+                for args,idx in ls:
+                    if 'http2' not in args:
+                        edits[f].append((idx,marked('        http2')))
+            edits[f].append((pos,marked(locs)))
+        else:
+            for s in sites:
+                if any(a[1].rsplit(':',1)[-1]==p and 'ssl' not in a and 'quic' not in a for a,_ in s['listen']):
+                    raise RuntimeError('端口已有非 TLS 站点，请改用其他 HTTPS 端口')
+            require(re.fullmatch(r'/[A-Za-z0-9_./-]+',str(cert)), '证书目录包含不支持的字符')
+            flag = '' if modern else ' http2'
+            block = 'server {\n    listen '+p+' ssl'+flag+';\n'
+            if v6=='1':
+                block += '    listen [::]:'+p+' ssl'+flag+';\n'
+            if modern:
+                block += '    http2 on;\n'
+            block += ('    server_name '+name+';\n    ssl_certificate '+str(cert/'server.crt')+
+                      ';\n    ssl_certificate_key '+str(cert/'server.key')+';\n')
+            standalone.append(block+locs+'\n    location / { return 404; }\n}\n')
+    for f,changes in edits.items():
+        for idx,addition in sorted(changes,reverse=True):
+            nextfiles[f] = nextfiles[f][:idx]+addition+nextfiles[f][idx:]
+    if standalone:
+        dest = None
+        for sub in ('http.d','conf.d','sites-enabled'):
+            folder = root/sub
+            if folder.is_dir() and re.search(r'(?m)^\s*include\s+(?:/etc/nginx/)?'+re.escape(sub)+r'/\*(?:\.conf)?\s*;',dump):
+                dest = folder/'musicbox-xhttp.conf'
+                break
+        require(dest and not dest.is_symlink() and root.resolve() in dest.resolve().parents, '未找到可用的 HTTPS 站点或标准 include 目录')
+        require(not dest.exists() or previous.get(dest,'').startswith(whole),'同名文件未由 musicbox 管理')
+        bodytext = '\n'.join(standalone)
+        nextfiles[dest] = whole+'# '+hashlib.sha256(bodytext.encode()).hexdigest()+'\n'+bodytext
+    return [(p,previous.get(p),body) for p,body in nextfiles.items() if body != previous.get(p)]
+
+def content(f):
+    return f.read_bytes().decode('utf8','surrogateescape') if f.exists() else None
+
+def write(f, body, ref=None):
+    if body is None:
+        if f.exists():
+            f.unlink()
+        return
+    old = ref if ref is not None else f
+    fd, tmp = tempfile.mkstemp(dir=str(f.parent), prefix='.mb-')
+    try:
+        with os.fdopen(fd,'wb') as out:
+            out.write(body.encode('utf8','surrogateescape'))
+            out.flush()
+            os.fsync(out.fileno())
+        if old.exists():
+            info = old.stat()
+            shutil.copystat(str(old),tmp)
+            os.chown(tmp,info.st_uid,info.st_gid)
+            os.utime(tmp,None)
+        os.replace(tmp,str(f))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def apply():
+    for r in rows:
+        validate(r)
+    if op=='probe':
+        for stage in ('backend','nginx','public'):
+            verify(stage)
+        return
+    if rows:
+        verify('backend',3)
+    dump = run('nginx','-T')
+    ver = subprocess.run(['nginx','-v'],stderr=subprocess.PIPE).stderr
+    nums = re.search(rb'(\d+)\.(\d+)\.(\d+)',ver)
+    require(nums,'无法识别 Nginx 版本')
+    changes = plan(dump,tuple(map(int,nums.groups())) >= (1,25,1))
+    backup = P(tempfile.mkdtemp(prefix='nginx-backup-',dir=str(cfg))) if changes else None
+    done, switched = [], False
+    old_state = content(managed)
+    if backup:
+        print('  Nginx 备份 '+str(backup),file=sys.stderr)
+        (backup/'files.json').write_text(json.dumps([str(p) for p,_,_ in changes]))
+    try:
+        for i,(p,old,new) in enumerate(changes):
+            require(not p.is_symlink() and content(p)==old, '配置被并发修改，取消写入')
+            ref = backup/str(i)
+            if old is not None:
+                shutil.copy2(str(p),str(ref))
+                st = p.stat()
+                os.chown(str(ref),st.st_uid,st.st_gid)
+            write(p,new)
+            done.append((p,old,new,ref))
+        run('nginx','-t')
+        if running=='1':
+            switched = True
+            run('nginx','-s','reload')
+        elif rows:
+            svc('start')
+            switched = True
+        if rows:
+            verify('nginx',5)
+        write(managed,'031\n' if rows else None)
+    except BaseException:
+        for p,old,new,ref in reversed(done):
+            if content(p)==new:
+                write(p,old,ref)
+            else:
+                print('  ! 并发修改未覆盖，请用备份核查 '+str(p),file=sys.stderr)
+        if content(managed)!=old_state:
+            write(managed,old_state)
+        if switched:
+            if running=='1':
+                run('nginx','-t')
+                run('nginx','-s','reload')
+            else:
+                svc('stop')
+        raise
+    if rows:
+        try:
+            verify('public')
+        except Exception as e:
+            print('  ! 本机反代通过，公网入口未确认，检查 DNS、CDN、NAT 回环和防火墙。'+str(e),file=sys.stderr)
+
+if __name__ == '__main__':
+    def interrupted(sig, frame):
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM,interrupted)
+    signal.signal(signal.SIGHUP,interrupted)
+    try:
+        apply()
+    except (Exception,KeyboardInterrupt) as e:
+        print('  ✗ Nginx 操作失败 '+str(e),file=sys.stderr)
+        sys.exit(1)
+MB_NGINX_PY
+    [[ $? == 0 ]] || return 1
+    if [[ "$after" != "[]" && "$op" != probe ]]; then
+        svc enable nginx >/dev/null 2>&1 || _warn "请确认 Nginx 开机自启"
+        _ok "Nginx 本机反代检查通过"
+    fi
+    return 0
+)
+
 _xr_render() {
     local db="${1:-$DB_FILE}"
-    jq -e --arg listen "$(_listen_addr)" --arg ssl "$SSL_DIR" --arg today "$(date +%F)" '
+    jq -e --arg listen "$(_listen_addr)" --arg ssl "$SSL_DIR" --arg today "$(date +%F)" "$(_xr_identity_jq)"'
         def valid_port: type == "number" and floor == . and . >= 1 and . <= 65535;
         def verify($ok; $message): if $ok then . else error($message) end;
+        (if .xray_routing==null then null else (.xray_routing|mbcheck) end) as $b |
         [(.xray_core // {}) | to_entries[] | .key as $p
          | verify((["vless-xhttp-enc","vless-xhttp-cdn","vless-tcp-enc"] | index($p)) != null; "未知 Xray 协议")
          | .value[] | . as $i | ($p != "vless-tcp-enc") as $http
@@ -6017,14 +6604,25 @@ _xr_render() {
          | {tag:($p+"-"+(.port|tostring)),listen:(if .nginx==true then "127.0.0.1" else $listen end),
             port:.port,protocol:"vless",
             settings:{decryption:.decryption,clients:[
-                .users[] | select(.enabled != false and ((.expire_date // "")=="" or .expire_date >= $today))
-                | {id:.secret,flow:"xtls-rprx-vision"}]},
+                .users[] | select(mbactive)
+                | {id:.secret,flow:"xtls-rprx-vision"} + (if $b==null then {} else {email:mbid($i.port)} end)]},
             streamSettings:({network:(if $http then "xhttp" else "tcp" end),
                 security:"tls",tlsSettings:{minVersion:"1.2",
                   certificates:[{certificateFile:($ssl+"/server.crt"),keyFile:($ssl+"/server.key"),oneTimeLoading:false}]}}
                 + (if $http then {xhttpSettings:{path:.path,host:.sni,mode:"auto"}} else {} end))}
         ] | verify(length>0 and ((map(.port)|unique|length)==length); "Xray 端口为空或重复")
-        | {log:{loglevel:"warning"},inbounds:.,outbounds:[{protocol:"freedom",tag:"direct"}]}' "$db"
+        | . as $ins
+        | if $b == null then {log:{loglevel:"warning"},inbounds:$ins,outbounds:[{protocol:"freedom",tag:"direct"}]}
+          else
+            [$ins[] | .settings.clients[].email] as $names
+            | verify(($names|unique|length)==($names|length) and all($ins[]; .port!=$b.port); "本机分流端口或身份冲突")
+            | {log:{loglevel:"warning"},inbounds:$ins,
+               outbounds:([{protocol:"blackhole",tag:"mb-deny"}]+[$names[] as $n |
+                 {protocol:"socks",tag:$n,settings:{address:"127.0.0.1",port:$b.port,user:$n,pass:$b.password}}]),
+               routing:{domainStrategy:"AsIs",rules:([$names[] as $n |
+                   {type:"field",user:[$n],outboundTag:$n}] +
+                   [{type:"field",network:"tcp,udp",outboundTag:"mb-deny"}])}}
+          end' "$db"
 }
 
 _xr_validate() {
@@ -6053,6 +6651,7 @@ _xr_service() {
 }
 
 _xr_remove() {
+    if [[ -f "$CFG/xr-nginx.managed" ]]; then _xr_ng_manage - cleanup || return 1; fi
     if _xr_running; then svc stop "$XR_SVC" >/dev/null 2>&1 || return 1; fi
     svc disable "$XR_SVC" >/dev/null 2>&1 || :
     rm -f "$(_xr_unit)" "$XR_CONFIG" "$CFG/xray-nginx.inc" "$CFG/xray.paused" \
@@ -6093,12 +6692,12 @@ EOF
     done < <(jq -r '.xray_core[][] | select(.nginx==true) | "\(.port)|\(.path)|\(.sni)"' "$1")
     if [[ -s "$out" ]]; then
         mv -f "$out" "$CFG/xray-nginx.inc" || return 1
-        _info "Nginx 片段在 $CFG/xray-nginx.inc，按域名加入现有 HTTPS 站点并校验。脚本不会覆盖站点。"
+        _info "Nginx 手动参考片段在 $CFG/xray-nginx.inc。已自动托管时请勿重复 include。"
     else rm -f "$out" "$CFG/xray-nginx.inc"; fi
 }
 
 # 配置先离线检查，再原子切换。修改用户时不启动原本暂停的服务。
-_xr_apply() (
+_xr_apply_core() (
     local db="${1:-$DB_FILE}" action="${2:-reload}" dir had=0 was=0 hadunit=0
     jq -e 'type=="object" and ((.xray_core // {})|type=="object")' "$db" >/dev/null || return 1
     if ! _xr_has "$db"; then
@@ -6113,6 +6712,7 @@ _xr_apply() (
     [[ -f "$(_xr_unit)" ]] && hadunit=1
     if [[ -s "$XR_CONFIG" ]]; then
         if [[ "$action" == reload ]] && cmp -s "$dir/next.json" "$XR_CONFIG"; then
+            _xr_ng_manage "$db" "$action" || return 1
             _xr_nginx "$db"; return $?
         fi
         cp -p "$XR_CONFIG" "$dir/old.json" || return 1
@@ -6128,6 +6728,7 @@ _xr_apply() (
         ((was)) && op=restart
         svc "$op" "$XR_SVC" >/dev/null 2>&1 && _xr_healthy || ok=0
     fi
+    if ((ok)) && ! _xr_ng_manage "$db" "$action"; then ok=0; fi
     if ((ok)); then
         _xr_nginx "$db" || _warn "Nginx 片段写入失败"
         if [[ "$action" == start || "$action" == install ]]; then rm -f "$CFG/xray.paused"; fi
@@ -6139,17 +6740,20 @@ _xr_apply() (
     if ((had)); then mv -f "$dir/old.json" "$XR_CONFIG" || return 1
     else rm -f "$XR_CONFIG"; fi
     if ((was)); then svc start "$XR_SVC" >/dev/null 2>&1 && _xr_healthy || _err "旧服务未能重新启动"; fi
-    _err "Xray 启动失败，已撤回新配置"; return 1
+    _err "Xray 或 Nginx 检查失败，已撤回新配置"; return 1
 )
 
-# 持锁期间只应用 Xray 的变更，不触碰 Sing-box。若写库失败，用旧库重建。
+# 持锁应用 Xray、可选本机分流和 Nginx，再原子发布数据库。
 _xr_publish_db() {
     local candidate="$1" action="${XR_DB_ACTION:-reload}"
     if ! _xr_has "$DB_FILE" && ! _xr_has "$candidate"; then mv -f "$candidate" "$DB_FILE"; return $?; fi
-    if ! jq -es 'length==2 and ((.[0].xray_core // {}) == (.[1].xray_core // {}))' \
+    if ! jq -es 'length==2 and (.[0].xray_routing==.[1].xray_routing)
+      and (.[1].xray_routing==null or
+           ((.[0]|[.routing_rules,.routing,.chain_proxy,.balancer_groups]) ==
+            (.[1]|[.routing_rules,.routing,.chain_proxy,.balancer_groups]))) and ((.[0].xray_core // {}) == (.[1].xray_core // {}))' \
                   "$DB_FILE" "$candidate" >/dev/null; then
-        if [[ "$action" == install || -s "$XR_CONFIG" || -f "$(_xr_unit)" ]]; then
-            _xr_apply "$candidate" "$action" || return 1
+        if [[ "$action" == install || "$action" == route || -s "$XR_CONFIG" || -f "$(_xr_unit)" ]]; then
+            _xr_apply "$candidate" "${action/route/reload}" || return 1
             if ! mv -f "$candidate" "$DB_FILE"; then
                 _xr_apply "$DB_FILE" start || _err "数据库写入失败，回滚未完成"
                 return 1
@@ -6176,7 +6780,7 @@ _xr_register() {
               ($new.nginx==true and .nginx==true and .sni==$new.sni and .path==$new.path))
             then error("重复端口或路径") else . end
         | ($prev.users // [{name:"default",secret:$uuid,enabled:true,used:0,quota:0,created:$date,expire_date:"",routing:""}]) as $users
-        | .xray_core[$p]=([$list[] | select((.port|tostring)!=$old)] + [$new+{users:$users}])
+        | .xray_core[$p]=([$list[] | select((.port|tostring)!=$old)] + [$new+{users:$users}+(if $prev.outbound then {outbound:$prev.outbound} else {} end)])
         | .version=$v'
     rc=$?
     rm -f "$instance"
@@ -6185,7 +6789,7 @@ _xr_register() {
 
 _xr_install_instance() {
     local proto="$1" replace="${2:-}" sni addr path="" mode="" port ext nginx=false def key old cfg id
-    local XR_DEC="" XR_ENC="" public
+    local XR_DEC="" XR_ENC="" public local_https=0 XR_NG_FORCE=0
     [[ "${INSTALL_FORCE_NEW:-0}" != 1 ]] || { _err "专用出口只支持 Sing-box"; return 1; }
     _batch_setup_cert "$proto" true || return 2
     sni="$CERT_DOMAIN"
@@ -6195,8 +6799,9 @@ _xr_install_instance() {
         _info "CDN 模式请先配置域名、严格 HTTPS 回源和不缓存规则。默认使用 packet-up。"
     fi
     if [[ "$proto" != vless-tcp-enc ]]; then
-        if _ask_yes "通过已有 Nginx 站点共用 HTTPS 端口？需手动加入 location 片段"; then
+        if _ask_yes "通过 Nginx 共用 HTTPS 端口？自动配置匹配站点或新建独立站点并检查连通性"; then
             nginx=true
+            XR_NG_FORCE=1
             _info "下一步填写本机回环端口，不能与站点端口相同"
         fi
     fi
@@ -6208,6 +6813,12 @@ _xr_install_instance() {
     public="${ext:-$def}"
     _is_valid_port "$public" && [[ "$public" =~ ^[1-9][0-9]{0,4}$ ]] || { _err "公网端口无效"; return 1; }
     if [[ "$nginx" == true && "$public" == "$port" ]]; then _err "反代端口与回环端口重复"; return 1; fi
+    if [[ "$nginx" == true ]]; then
+        read -rp "  本机 Nginx HTTPS 端口（非 NAT 通常同公网）[$public]: " local_https || return 2
+        local_https="${local_https:-$public}"
+        [[ "$local_https" =~ ^[1-9][0-9]{0,4}$ ]] && _is_valid_port "$local_https" &&
+            [[ "$local_https" != "$port" ]] || { _err "HTTPS 端口无效或与回环端口冲突"; return 1; }
+    fi
     read -rp "  连接地址（域名或 IP）[$sni]: " addr || return 2
     addr="${addr:-$sni}"
     _is_valid_host "$addr" && [[ "$addr" =~ ^[A-Za-z0-9.:-]+$ ]] || { _err "地址无效"; return 1; }
@@ -6230,7 +6841,8 @@ _xr_install_instance() {
             case "$mode" in auto|stream-up|stream-one|packet-up) ;; *) _err "无效模式"; return 1 ;; esac
         fi
     fi
-    _info "Xray 独立直连出口，$addr:$public → 本机 $port，TLS 域名 $sni ${mode:+模式 $mode}"
+    _info "Xray 独立服务，$addr:$public → 本机 $port，TLS 域名 $sni ${mode:+模式 $mode}"
+    _xr_route_status
     _ask_yes "确认安装 $(get_protocol_name "$proto")?" || return 2
     install_xray || return 1
     if [[ -n "$old" ]]; then
@@ -6240,11 +6852,12 @@ _xr_install_instance() {
     fi
     id=$(gen_uuid) || return 1
     cfg=$(printf '%s\n%s\n' "$XR_DEC" "$XR_ENC" | jq -Rs --argjson pt "$port" --argjson ext "$public" \
-        --arg h "$sni" --arg addr "$addr" --arg path "$path" --arg mode "$mode" --argjson ng "$nginx" '
+        --arg h "$sni" --arg addr "$addr" --arg path "$path" --arg mode "$mode" --argjson ng "$nginx" --argjson https "$local_https" '
         (split("\n")) as $k | {port:$pt,public_port:$ext,sni:$h,address:$addr,nginx:$ng,
-        path:$path,mode:$mode,decryption:$k[0],encryption:$k[1]}') || return 1
+        path:$path,mode:$mode,decryption:$k[0],encryption:$k[1]} + (if $ng then {nginx_port:$https} else {} end)') || return 1
     _xr_register "$proto" "$cfg" "$replace" "$id" || { _err "Xray 安装失败，原数据库已保留"; return 1; }
     [[ "$nginx" == true ]] || allow_port "$port" tcp >&2
+    if [[ "$nginx" == true ]]; then allow_port "$local_https" tcp >&2; fi
     INSTALLED_PORTS+=("$proto:$port")
     return 0
 }
@@ -6279,7 +6892,7 @@ _xr_cli() {
         status)
             if [[ -x "$XR_BIN" ]]; then _info "Musicbox Xray v$(_xr_version "$XR_BIN")"; else _info "未安装 Xray"; fi
             if _xr_running; then _ok "Xray 正在运行"; else _info "Xray 未运行"; fi
-            return 0 ;;
+            _xr_route_status; return 0 ;;
         update) _xr_upgrade "${2:-latest}"; return $? ;;
         purge)
             ! _xr_has || { _err "请先卸载所有 Xray 协议"; return 1; }
@@ -6300,10 +6913,25 @@ _xr_cli() {
             _ok "Xray 已停止，其他服务保持原状态" ;;
         cpu) _xr_cpu "${2:-}" ;;
         nginx) _xr_nginx "$DB_FILE" && { [[ ! -s "$CFG/xray-nginx.inc" ]] || cat "$CFG/xray-nginx.inc"; } ;;
+        nginx-apply)
+            _xr_running || { _err "请先启动 Xray"; return 1; }
+            _db_lock_acquire || return 1
+            local rc=0
+            _xr_ng_manage "$DB_FILE" repair || rc=1
+            _db_lock_release
+            if ((rc==0)); then
+                local front
+                while read -r front; do [[ -z "$front" ]] || allow_port "$front" tcp >&2; done < <(_xr_ng_rows "$DB_FILE" | jq -r '.[].nginx_port' | sort -u)
+                _refresh_subscription_files
+            fi
+            return "$rc" ;;
+        probe) _xr_ng_manage "$DB_FILE" probe ;;
+        routing) _xr_route_toggle "${2:-status}" ;;
+        outlet) _xr_outlet "${2:-}" "${3:-}" ;;
         logs)
             if [[ "$DISTRO" == alpine ]]; then grep -i musicbox-xray /var/log/messages 2>/dev/null | tail -50 || _warn "未找到日志"
             else journalctl -u "$XR_SVC" -n 60 --no-pager; fi ;;
-        *) _err "用法：mb --xray status|check|start|stop|restart|update [版本]|cpu 百分比|nginx|logs|purge"; return 1 ;;
+        *) _err "用法：mb --xray status|check|start|stop|restart|update [版本]|cpu 百分比|nginx|nginx-apply|probe|routing|outlet|logs|purge"; return 1 ;;
     esac
 }
 
@@ -6320,6 +6948,9 @@ _xr_menu() {
         _item 6 "查看 Nginx 共用端口片段"
         _item 7 "查看日志"
         _item 8 "移除未使用的 Musicbox Xray 内核"
+        _item 9 "自动配置 / 修复 Nginx 并检查 XHTTP"
+        _item 10 "检查后端、本机 HTTPS 和公网入口"
+        _item 11 "共享分流和端口出口"
         _item 0 "返回"
         read -rp "  请选择: " n || return
         case "$n" in
@@ -6328,6 +6959,7 @@ _xr_menu() {
             5) read -rp "  百分比，100 为一核，0 取消: " v; _xr_cli cpu "$v" ;;
             6) _xr_cli nginx ;; 7) _xr_cli logs ;;
             8) _ask_yes "确认移除专用内核？" && _xr_cli purge ;;
+            9) _xr_cli nginx-apply ;; 10) _xr_cli probe ;; 11) _xr_route_menu ;;
             0|"") return 0 ;; *) continue ;;
         esac
         _pause
@@ -6532,7 +7164,7 @@ restart_svc() {
 svc_list() {
     local db="$CFG/db.json" p
     [[ -f "$db" ]] || return
-    [[ -n "$(jq -r '.singbox | keys[]?' "$db" 2>/dev/null)" ]] && echo "vless-singbox:sing-box"
+    jq -e '((.singbox // {})|length>0) or (.xray_routing!=null and ((.xray_core // {})|length>0))' "$db" >/dev/null 2>&1 && echo "vless-singbox:sing-box"
     if [[ ! -f "$CFG/xray.paused" && ! -f "$CFG/paused" && -s "$CFG/xray-core.json" ]] &&
        jq -e '(.xray_core // {}) | length>0' "$db" >/dev/null 2>&1; then
         echo "vless-mb-xray:musicbox-xray"
@@ -6695,7 +7327,7 @@ start_services() {
     init_db
 
     local sb_protos; sb_protos=$(get_singbox_protocols)
-    if [[ -n "$sb_protos" ]]; then
+    if [[ -n "$sb_protos" ]] || _xr_shared; then
         [[ -x "$SB_BIN" ]] || install_singbox || failed+=("$SB_SVC")
         gen_hop_nat_script
         if generate_singbox_config; then
@@ -6784,6 +7416,10 @@ restart_all_services() { stop_services; sleep 1; start_services; }
 
 # 配置变更后热重建（用户/分流/节点变更时调用）
 reload_config() {
+    if _xr_shared; then
+        if [[ -n "$(get_singbox_protocols)" ]]; then gen_hop_nat_script; fi
+        _xr_apply "$DB_FILE" reload; return $?
+    fi
     if [[ "${1:-}" == xray_core ]]; then _xr_apply "$DB_FILE" reload; return $?; fi
     if [[ -z "${1:-}" ]] && _xr_has; then _xr_apply "$DB_FILE" reload || return 1; fi
     local sb_protos; sb_protos=$(get_singbox_protocols)
@@ -7522,7 +8158,7 @@ show_services_status() {
     echo -e "  ${C}服务状态${NC}" >&2
     _line
     local sb; sb=$(get_singbox_protocols)
-    if [[ -n "$sb" ]]; then
+    if [[ -n "$sb" ]] || _xr_shared; then
         if svc status "$SB_SVC" >/dev/null 2>&1; then
             echo -e "  ${G}●${NC} Sing-box - ${G}运行中${NC} ${D}(v$(_sb_version))${NC}" >&2
             local p; for p in $sb; do echo -e "      ${D}└ $(get_protocol_name "$p")${NC}" >&2; done
@@ -8354,6 +8990,7 @@ show_routing_status() {
     echo "" >&2
     echo -e "  ${C}出口状态${NC}" >&2
     _line
+    if _xr_has; then _xr_route_status; fi
     local div; div=$(db_get_direct_ip_version)
     local dtxt
     case "$div" in
@@ -9185,7 +9822,7 @@ _select_port_protocol() {
     done
     _item "0" "返回"
     _line
-    echo -e "  ${D}Snell 与 Xray 由独立进程承载、不经过 Sing-box 路由，无法绑定出口${NC}" >&2
+    echo -e "  ${D}Snell 不支持该绑定。Xray 请在分流管理的第 10 项指定端口出口。${NC}" >&2
     local ch; read -rp "  请选择: " ch
     [[ "$ch" =~ ^[0-9]+$ ]] && (( ch >= 1 && ch <= ${#opts[@]} )) || return 1
     echo "${opts[$((ch-1))]}"
@@ -9329,7 +9966,7 @@ port_outbound_delete() {
     local proto="${sel%%|*}" port="${sel##*|}"
     _ask_yes "确认删除 $(get_protocol_name "$proto") 端口 ${port}（含该端口的凭证）?" || return 0
     db_remove_port singbox "$proto" "$port" || { _err "删除失败"; return 1; }
-    if [[ -z "$(get_singbox_protocols)" ]]; then
+    if [[ -z "$(get_singbox_protocols)" ]] && ! _xr_shared; then
         svc stop "$SB_SVC" 2>/dev/null; svc disable "$SB_SVC" 2>/dev/null
         rm -f "$SB_CONFIG"
         _info "已无 Sing-box 协议，服务已停止"
@@ -9389,10 +10026,12 @@ manage_routing() {
         _item "7" "访问限制"
         _item "8" "查看当前配置"
         _item "9" "专用出口端口 ${D}(新建端口，全部流量走指定节点)${NC}"
+        _item "10" "Xray 共享分流 / 指定端口出口"
         _item "0" "返回"
         _line
         local ch; read -rp "  请选择: " ch
         case "$ch" in
+            10) _xr_route_menu; _pause ;;
             9) manage_port_outbounds ;;
             1) manage_chain_proxy ;;
             2) configure_routing_rules ;;
@@ -10208,7 +10847,7 @@ select_protocol() {
     _item "21" "VLESS + ENC + TCP + TLS + Vision"
     _item "0"  "返回"
     _line
-    echo -e "  ${D}19–21 使用独立直连出口，不继承 Sing-box 分流。${NC}" >&2
+    echo -e "  ${D}19–21 默认直连，可在分流管理的第 10 项共享 Sing-box 规则。${NC}" >&2
     echo -e "  ${D}支持多选：用空格或英文逗号分隔，例如 1 8 9 或 1,8,9${NC}" >&2
     echo -e "  ${D}会按你输入的顺序依次进入各协议的安装流程${NC}" >&2
     _line
@@ -10755,7 +11394,7 @@ uninstall_specific_protocol() {
         if ! _xr_has; then _xr_remove || return 1; fi
         sync_traffic_counters 2>/dev/null || true
         _refresh_subscription_files
-        _ok "已卸载此 Xray 实例，原有 Sing-box 未重启"
+        _ok "已卸载此 Xray 实例，相关配置已同步"
         _pause; return 0
     fi
     if [[ "$core" == "snell" ]] && ! db_exists snell "$proto"; then
@@ -10771,7 +11410,7 @@ uninstall_specific_protocol() {
         rm -f "${SNELL_CONF[$proto]}"
     fi
 
-    if [[ -z "$(get_singbox_protocols)" ]]; then
+    if [[ -z "$(get_singbox_protocols)" ]] && ! _xr_shared; then
         svc stop "$SB_SVC" 2>/dev/null; svc disable "$SB_SVC" 2>/dev/null
         rm -f "$SB_CONFIG"
         _info "已无 Sing-box 协议，服务已停止"
@@ -10880,7 +11519,7 @@ _add_user() {
     fi
 
     local routing=""
-    if [[ "$core" != xray_core ]] && _ask_yes "是否为该用户配置专属出口路由?"; then
+    if { [[ "$core" != xray_core ]] || _xr_shared; } && _ask_yes "是否为该用户配置专属出口路由?"; then
         routing=$(_select_outbound "选择该用户的出口" "true") || routing=""
     fi
 
@@ -10889,7 +11528,7 @@ _add_user() {
     echo -e "  用户名: ${G}${name}${NC}" >&2
     echo -e "  凭证  : ${G}${secret}${NC}" >&2
     echo -e "  配额  : ${G}${quota_gb} GB${NC}   到期: ${G}${expire:-永久}${NC}" >&2
-    echo -e "  出口  : ${G}$( if [[ "$core" == xray_core ]]; then echo Xray直连; else [[ -n "$routing" ]] && _outbound_display "$routing" || echo "全局规则"; fi )${NC}" >&2
+    echo -e "  出口  : ${G}$( if [[ "$core" == xray_core ]] && ! _xr_shared; then echo Xray直连; else [[ -n "$routing" ]] && _outbound_display "$routing" || echo "全局规则"; fi )${NC}" >&2
     _line
     _ask_yes "确认添加?" || return 0
 
@@ -11047,13 +11686,16 @@ manage_users() {
                 _pause ;;
             7)
                 _select_protocol_for_users || continue
-                [[ "$SELECTED_CORE" != xray_core ]] || { _warn "Xray 用户使用独立直连出口"; _pause; continue; }
+                if [[ "$SELECTED_CORE" == xray_core ]] && ! _xr_shared; then _warn "请先开启 Xray 共享分流"; _pause; continue; fi
                 _show_users_list "$SELECTED_CORE" "$SELECTED_PROTO"
                 local u; u=$(_pick_user "$SELECTED_CORE" "$SELECTED_PROTO") || { _pause; continue; }
-                local r; r=$(_select_outbound "选择该用户的出口" "true") || { _info "已取消"; _pause; continue; }
-                db_set_user_routing "$SELECTED_CORE" "$SELECTED_PROTO" "$u" "$r"
-                _ok "$u 出口已设为: $(_outbound_display "$r")"
-                reload_config; _pause ;;
+                local r
+                if [[ "$SELECTED_CORE" == xray_core ]] && _ask_yes "恢复为端口及全局规则？"; then r=""
+                else r=$(_select_outbound "选择该用户的出口" "true") || { _info "已取消"; _pause; continue; }; fi
+                db_set_user_routing "$SELECTED_CORE" "$SELECTED_PROTO" "$u" "$r" || { _err "路由保存失败"; _pause; continue; }
+                _ok "$u 出口已设为: $(_outbound_display "${r:-继承}")"
+                if [[ "$SELECTED_CORE" != xray_core ]]; then reload_config; fi
+                _pause ;;
             8) _select_protocol_for_users && { _show_user_links "$SELECTED_CORE" "$SELECTED_PROTO"; _pause; } ;;
             9) sync_traffic_counters; show_port_traffic; _pause ;;
             0) return ;;
@@ -11446,7 +12088,7 @@ generate_sub_files() {
             fi
             # 网关损坏时仍须刷新其他协议，特别是已撤销的账户。
             _warn "网关配置异常，暂从 Clash 移除本机入口，其他协议照常刷新"
-            bridge_mode=skip-ts
+            bridge_mode="skip-ts"
         fi
     fi
     uuid=$(get_sub_uuid) || return 1
@@ -11593,6 +12235,11 @@ setup_subscription() {
     ssl_protocols TLSv1.2 TLSv1.3;"
     fi
 
+    local subprev=""
+    if [[ -f "$CFG/xr-nginx.managed" && -f "$conf" ]]; then
+        subprev=$(mktemp "$CFG/.ngsub.XXXXXX") || return 1
+        cp -p "$conf" "$subprev" || return 1
+    fi
     cat >"$conf" <<EOF
 server {
     listen ${port}${ssl_l};
@@ -11617,6 +12264,16 @@ EOF
 <p>This site is under maintenance.</p></body></html>
 EOFH
 
+    if [[ -f "$CFG/xr-nginx.managed" ]]; then
+        if ! _xr_ng_manage "$DB_FILE" repair; then
+            if [[ -n "$subprev" ]]; then cp -p "$subprev" "$conf"
+            else rm -f "$conf"; fi
+            nginx -t && nginx -s reload
+            _err "订阅站点与共享反代冲突，已撤回本次站点写入"
+            return 1
+        fi
+        [[ -z "$subprev" ]] || rm -f "$subprev"
+    fi
     if nginx -t >/dev/null 2>&1; then
         svc enable nginx 2>/dev/null
         svc restart nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1
@@ -11693,9 +12350,22 @@ manage_subscription() {
                 5) set_node_name; _pause ;;
                 4)
                     _ts_unpublish || { _pause; continue; }
+                    if [[ -f "$CFG/xr-nginx.managed" ]]; then
+                        local sf save
+                        sf="$(_nginx_conf_dir)/vless-sub.conf"
+                        if [[ -f "$sf" ]]; then
+                            save=$(mktemp "$CFG/.ngoff.XXXXXX") || continue
+                            cp -p "$sf" "$save" && rm -f "$sf" || continue
+                            if ! _xr_ng_manage "$DB_FILE" repair; then
+                                cp -p "$save" "$sf"; nginx -t && nginx -s reload
+                                _err "无法保留 XHTTP 站点，已取消停用订阅"; _pause; continue
+                            fi
+                            rm -f "$save"
+                        fi
+                    fi
                     rm -f /etc/nginx/conf.d/vless-sub.conf /etc/nginx/http.d/vless-sub.conf "$CFG/sub.info"
                     local others; others=$(ls /etc/nginx/conf.d/*.conf /etc/nginx/http.d/*.conf 2>/dev/null | wc -l)
-                    if [[ "$others" -eq 0 ]]; then svc stop nginx 2>/dev/null; _info "Nginx 已停止"
+                    if [[ "$others" -eq 0 && ! -f "$CFG/xr-nginx.managed" ]]; then svc stop nginx 2>/dev/null; _info "Nginx 已停止"
                     else nginx -s reload >/dev/null 2>&1; fi
                     _refresh_subscription_files
                     _ok "订阅服务已停用；本地订阅文件仍会自动维护"; _pause ;;
@@ -12401,7 +13071,8 @@ manage_protocol_services() {
             1) restart_all_services && _ok "所有服务已重启"; _pause ;;
             2) stop_services; touch "$CFG/paused"; _ok "所有服务已停止"; _pause ;;
             3) start_services && _ok "所有服务已启动"; _pause ;;
-            4) generate_singbox_config && reload_config singbox && _refresh_subscription_files; _pause ;;
+            4) if _xr_shared; then reload_config && _refresh_subscription_files
+               else generate_singbox_config && reload_config singbox && _refresh_subscription_files; fi; _pause ;;
             5)
                 if [[ -f "$SB_CONFIG" ]]; then
                     "$SB_BIN" check -c "$SB_CONFIG" && _ok "配置校验通过" || _err "配置校验失败"
@@ -12668,7 +13339,7 @@ upgrade_singbox_transactional() {  # upgrade_singbox_transactional [version]
     _info "下载并预检 Sing-box v${target}..."
     _download_singbox_binary "$target" "$candidate" || { rm -rf "$txn"; return 1; }
 
-    if [[ -n "$(get_singbox_protocols)" ]]; then
+    if [[ -n "$(get_singbox_protocols)" ]] || _xr_shared; then
         candidate_config="$txn/singbox.json"
         if ! SONGBOX_SB_VERSION_OVERRIDE="$target" SONGBOX_SB_CHECK_BIN="$candidate" \
              generate_singbox_config "$candidate_config"; then
@@ -12896,7 +13567,7 @@ do_update() {
     fi
 
     # 语法校验 + 版本提取，避免把坏脚本写进系统
-    if ! bash -n "$tmp" 2>/dev/null; then
+    if ! bash -n "$tmp"; then
         rm -f "$tmp"; _err "下载的脚本语法校验失败，已放弃更新"; return 1
     fi
     if ! grep -qx 'readonly AUTHOR="NeverF1ower"' "$tmp" ||
@@ -13946,17 +14617,17 @@ _ts_check() (
 )
 
 _ts_deps() {
-    local cmd missing=false
+    local cmd ts_needs_pkg=false
     local -a pkgs=(curl ca-certificates openssl iproute2 tar gzip coreutils jq)
     for cmd in curl openssl ip ss tar gzip install sha256sum jq; do
-        check_cmd "$cmd" || missing=true
+        check_cmd "$cmd" || ts_needs_pkg=true
     done
-    [[ -s /etc/ssl/certs/ca-certificates.crt ]] || missing=true
+    [[ -s /etc/ssl/certs/ca-certificates.crt ]] || ts_needs_pkg=true
     if [[ "$1" == tun ]]; then
-        if ! check_cmd iptables && ! check_cmd nft; then pkgs+=(iptables); missing=true; fi
-        if ! check_cmd sysctl; then pkgs+=(procps); missing=true; fi
+        if ! check_cmd iptables && ! check_cmd nft; then pkgs+=(iptables); ts_needs_pkg=true; fi
+        if ! check_cmd sysctl; then pkgs+=(procps); ts_needs_pkg=true; fi
     fi
-    [[ "$missing" == true ]] || return 0
+    [[ "$ts_needs_pkg" == true ]] || return 0
     if [[ "$DISTRO" == alpine ]]; then
         pkgs+=(iproute2-ss)
     else
@@ -14487,7 +15158,7 @@ tsubasa_menu() {
             4) action=status ;; 5) action=start ;; 6) action=stop ;;
             7) action=restart ;; 8) action=logs ;; 9) action=remove ;;
             10) action=sub ;; 11) action=publish ;; 12) action=unpublish ;; 13) action=sub-off ;;
-            14) action=export ;;
+            14) action="export" ;;
             0) return 0 ;; *) _err "无效选择"; continue ;;
         esac
         _ts_action "$action" || _warn "未完成操作，可查看日志进一步确认"
@@ -14509,6 +15180,7 @@ do_uninstall() {
     if [[ "$DISTRO" == alpine ]] && _udp_limit_saved >/dev/null; then
         set_udp_limit 0 0 || return 1
     fi
+    if [[ -f "$CFG/xr-nginx.managed" ]]; then _xr_ng_manage - cleanup || { _err "Nginx 清理失败，已停止卸载"; return 1; }; fi
     _info "停止所有服务..."
     stop_services
     [[ -x "$REALM_BIN" || -f "$REALM_CONF" ]] && realm_uninstall true
@@ -15163,7 +15835,7 @@ show_status() {
     local total=0 running=0 proto core
     local sb; sb=$(get_singbox_protocols)
     local sb_up=false
-    [[ -n "$sb" ]] && svc status "$SB_SVC" >/dev/null 2>&1 && sb_up=true
+    { [[ -n "$sb" ]] || _xr_shared; } && svc status "$SB_SVC" >/dev/null 2>&1 && sb_up=true
     for proto in $sb; do ((total++)); [[ "$sb_up" == "true" ]] && ((running++)); done
     for proto in $(get_xray_protocols); do ((total++)); _xr_running && ((running++)); done
     for proto in $(get_snell_protocols); do
@@ -16751,7 +17423,8 @@ case "${1:-}" in
         check_root; init_db; sync_all_rulesets; reload_config; exit 0 ;;
     --regen-config)
         check_root; init_db
-        if [[ -n "$(get_singbox_protocols)" ]]; then
+        if _xr_shared && [[ -n "$(get_singbox_protocols)" ]]; then gen_hop_nat_script; fi
+        if [[ -n "$(get_singbox_protocols)" ]] && ! _xr_shared; then
             gen_hop_nat_script
             generate_singbox_config && create_singbox_service && svc restart "$SB_SVC" || exit 1
         fi
@@ -16822,6 +17495,10 @@ case "${1:-}" in
   --xray status|check|start|stop|restart|logs|nginx
   --xray cpu N      Xray 独立 CPU 限额，100 为一个核心，0 清除
   --xray update [版本]   升级独立内核并校验
+  --xray nginx-apply   为已有共用 HTTPS 实例自动补配站点并检查
+  --xray probe         检查 XHTTP 后端、本机反代、对外地址
+  --xray routing on|off|status    共享 Sing-box 分流或恢复独立直连
+  --xray outlet 端口 出口          绑定 Xray 本机端口，inherit 解除绑定
   --xray purge      无 Xray 节点后移除专用内核
   --show-traffic    显示端口级流量统计
   --cpu-quota [百分比|0]

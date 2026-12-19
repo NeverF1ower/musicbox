@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.0`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.1`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -77,13 +77,16 @@ Debian、Ubuntu、CentOS 使用 systemd 管理服务，Alpine 使用 OpenRC。�
 | 20 | 同上，经 CDN 接入 | 客户端 packet-up，使用 CDN 域名 |
 | 21 | VLESS + ENC + TCP + TLS + Vision | 直连，不带 XHTTP 字段 |
 
-建议先执行 `mb --backup` 并妥善保管离线备份。在新端口测试 19，保留原节点直到新订阅在各客户端连通。原有 Sing-box 分流、WARP 和链式出口继续用于 Sing-box。新 Xray 入站使用独立直连出口，不自动继承这些规则。若业务要求必须经过指定出口，请先保留原方案。新协议首版使用 H2，不提供独立的 H3、上下行分离和 XMUX 自定义向导。
+建议先执行 `mb --backup` 并妥善保管离线备份。在新端口测试 19，保留原节点直到新订阅在各客户端连通。已有 Xray 实例和新实例默认独立直连。需要共享分流时执行 `mb --xray routing on`。新协议使用 H2，不提供独立的 H3、上下行分离和 XMUX 自定义向导。
 
 ### 域名、证书和端口
 
 - 复用或申请覆盖实际 SNI 的可信证书。所有本机托管 TLS 协议共用一套证书文件，替换前请核对全部域名。建议用 SAN 或通配符覆盖已有节点。客户端始终开启证书校验。
 - Xray 监听端口应与 Sing-box、Realm 及其他服务错开。公网端口用于订阅，NAT 映射需要由主机商或网关提供。20 需要自行配置 CDN 的 DNS、严格 HTTPS 回源和不缓存规则，确认公网端口及源站端口均受支持。
-- 共用现有 Nginx 站点时，选择本机独立回环端口和对外 HTTPS 端口。执行 `mb --xray nginx` 查看生成的片段，只将对应域名的 location 加入已有的 HTTPS server。核对证书信任库与 Host，先运行 `nginx -t` 再重载。更换路径、端口、域名或卸载后同步更新站点。不会自动改写用户站点。
+- 选择 Y 时会自动检查或安装 Nginx 与 Python 3，核对域名证书，用本机回环端口连接 Xray。填写对外 HTTPS 端口和 Nginx 本机监听端口，非 NAT 通常两者相同。客户端使用公网端口。选择 N 时仍由 Xray 独立监听。
+- 脚本按 `nginx -T` 的实际站点匹配域名与 TLS 端口。已有站点只插入带标记的 XHTTP 配置。没有匹配站点时，在标准 include 目录新建专用站点。遇到同名冲突、手工 include 或相同路径会停止，保留原文件。手工片段可继续用 `mb --xray nginx` 查看，自动模式下不要重复添加。
+- 改动前备份至 `/etc/vless-reality/nginx-backup-*`。检查 `nginx -t`、后端 TLS、前端 HTTP/2 协商及指定路径的 XHTTP 预检响应。本机检测失败尝试恢复配置，外部地址检测失败单列警告，便于分辨 CDN、NAT 回环和 DNS 问题。公网检测由服务器自身发起，客户端 VLESS 认证和实际转发需另测。
+- 自动模式适用于标准 Debian/Ubuntu、RHEL 系及 Alpine 的本机 Nginx。应具备 HTTP/2 模块和受信的完整证书链。容器内 Nginx、非标准服务名、仅特定 IP 监听、复杂模板或通配符站点请先核对，必要时选 N。脚本不代配云防火墙或 CDN。
 - Xray 独立运行于 `vless-mb-xray`，二进制在 `/usr/local/bin/musicbox-xray`。首次安装固定 [v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)，下载时核对 SHA-256。主动升级依赖 GitHub 官方 release 元数据提供校验摘要。所有 Xray 实例共用该服务，Xray 重启期间其已有连接会断开。
 - `xray vlessenc` 生成一组配对参数，默认选用第一组 X25519 认证。服务端 decryption 只保存在私有配置中。每端口使用独立密钥，新端口沿用同协议已有用户。重新配置已有实例保留密钥。用户和证书备份包含敏感信息，请勿提交到 GitHub。
 
@@ -95,7 +98,28 @@ OpenClash 使用支持 VLESS Encryption、XHTTP 和 Vision 的 Mihomo 内核，�
 mb --xray status
 mb --xray check
 mb --xray logs
+mb --xray nginx-apply
+mb --xray probe
 ```
+
+v0.3.0 已选 Y 的用户可以直接执行 `mb --xray nginx-apply`。命令读取现有数据库，不重置 UUID 或密钥。若原来手动配置过同路径或 include，先备份并处理重复配置。需要随时复查可用 `mb --xray probe`。
+
+### 共享分流
+
+在分流管理第 10 项或 Xray 管理第 11 项开启。也可以运行以下命令。
+
+```bash
+mb --xray routing on
+mb --xray routing status
+# 示例，按本机 Xray 监听端口替换 32100
+mb --xray outlet 32100 warp
+mb --xray outlet 32100 inherit
+mb --xray routing off
+```
+
+- Xray 解密后通过 127.0.0.1 上的随机端口和认证 SOCKS5 入口把流量交给本机 Sing-box。首次开启按需安装或重载后者，现有连接可能中断。两个内核都需要运行。关闭后恢复独立直连，保留用户及端口策略供下次开启使用。
+- 启用后沿用原分流菜单的域名、IP、GeoSite、GeoIP、访问限制、WARP、链式出口、负载均衡和指定本机源 IP。WARP 需配好出口并在规则中选用。访问限制先行，再依次匹配固定端口、用户和全局规则。未命中沿用 Sing-box 默认出口。指定端口或用户的出口失效时拒绝该策略的连接。规则集或全局出口缺失时拒绝应用不完整配置，请修复后再次同步。
+- 本机中转不保留原客户端源 IP 和原始入站 IP，多 IP 按入站地址映射仅适用于原 Sing-box 入站。可用端口或用户选择 bind 出口。XHTTP/ENC 作为上游链式节点的导入限制不变。共享入口不进入任何订阅，停止 Sing-box 后不会绕回 Xray 直连。
 
 主菜单 2 → 6 或 7 → x 可单独管理 Xray。CPU 独立限额受主机 cgroup 能力限制，systemd 上同时受已有共享限额约束。配额沿用原脚本的记录功能。订阅中的节点名带本机端口，以免多端口重名。
 
@@ -104,6 +128,7 @@ mb --xray logs
 ```bash
 bash -n musicbox.sh
 bash tests/test_xray_dual.sh
+bash tests/test_xray_031.sh
 bash tests/test_surge_vless.sh
 bash tests/test_subscription_sync.sh
 XRAY_TEST_BIN=/usr/local/bin/musicbox-xray MIHOMO_TEST_BIN=/usr/local/bin/mihomo bash tests/test_xray_dual.sh
@@ -391,6 +416,9 @@ tc qdisc show
 | `vless --sync-ruleset` | 更新 geosite/geoip 规则集并重载配置 |
 | `vless --regen-config` | 重建并重启已安装的 Sing-box 和 Xray |
 | `mb --xray status/check/start/stop/restart/logs/nginx` | 选择其中一个子命令 |
+| `mb --xray nginx-apply` / `probe` | 修复反代或仅测试 |
+| `mb --xray routing on\|off\|status` | 共享分流开关和状态 |
+| `mb --xray outlet 端口 出口` | direct、warp、block、chain:名称、balancer:组名、bind:IP 或 inherit |
 | `mb --xray update [版本]` | 更新 Xray 内核 |
 | `mb --xray cpu N` | 独立 CPU 百分比，0 移除独立限额 |
 | `mb --xray purge` | 在卸载全部 Xray 节点后清理专用二进制 |
@@ -495,7 +523,7 @@ vless --backup
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务。
 
-### v0.3.0
+### v0.3.1
 
 - 双内核管理，增加 XHTTP、CDN 和 TCP 三种 ENC + Vision 安装选项。
 - 新增 OpenClash、Surge 与 VLESS URI 输出，保留旧版 Surge 订阅。

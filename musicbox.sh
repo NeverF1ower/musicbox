@@ -11644,10 +11644,13 @@ _add_user() {
     if db_add_user "$core" "$proto" "$name" "$secret" "$quota_gb" "$expire" "$routing"; then
         _info "用户 $name 已写入数据库"
         [[ -n "$expire" ]] && install_expire_cron
-        _mb_finish_user_change "$core" || return 1
+        local add_user_rc=0
+        _mb_reload_user_change "$core" || add_user_rc=1
+        _refresh_subscription_files
+        ((add_user_rc == 0)) || return 1
         _ok "用户 $name 已添加"
     else
-        _err "添加失败"
+        _err "添加失败"; return 1
     fi
 }
 
@@ -11702,15 +11705,14 @@ install_expire_cron() {
     _ok "已安装用户到期检查任务 (每天 03:00)"
 }
 
-# 已入库的账号变更即使重载失败也应从订阅移除失效凭据。
-_mb_finish_user_change() {
-    local core="$1" user_apply_rc=0
+# Xray 的数据库事务已负责重载。各调用方即使重载失败也要刷新订阅，移除已撤销的凭据。
+_mb_reload_user_change() {
+    local core="$1"
     if [[ "$core" != xray_core ]] && ! reload_config "$core"; then
         _err "账号信息已保存，服务重载失败，运行中的旧凭据可能仍有效"
-        user_apply_rc=1
+        return 1
     fi
-    _refresh_subscription_files
-    return "$user_apply_rc"
+    return 0
 }
 
 check_and_disable_expired() {
@@ -11723,8 +11725,8 @@ check_and_disable_expired() {
         ((count++))
     done < <(db_expired_users)
     if [[ "$count" -gt 0 ]]; then
-        if ((has_sb)); then _mb_finish_user_change singbox || expiry_rc=1
-        else _refresh_subscription_files; fi
+        if ((has_sb)); then _mb_reload_user_change singbox || expiry_rc=1; fi
+        _refresh_subscription_files
     fi
     echo "$count"
     return "$expiry_rc"
@@ -11766,7 +11768,8 @@ manage_users() {
                 if _ask_yes "确认删除用户 $u?"; then
                     db_del_user "$SELECTED_CORE" "$SELECTED_PROTO" "$u"
                     [[ $? == 0 ]] || { _err "删除失败"; _pause; continue; }
-                    _mb_finish_user_change "$SELECTED_CORE" && _ok "已删除"
+                    _mb_reload_user_change "$SELECTED_CORE" && _ok "已删除"
+                    _refresh_subscription_files
                 fi
                 _pause ;;
             4)
@@ -11787,9 +11790,10 @@ manage_users() {
                 else
                     db_set_user_enabled "$SELECTED_CORE" "$SELECTED_PROTO" "$u" true || { _err "变更失败"; _pause; continue; }
                 fi
-                if _mb_finish_user_change "$SELECTED_CORE"; then
+                if _mb_reload_user_change "$SELECTED_CORE"; then
                     if [[ "$cur" == true ]]; then _ok "$u 已禁用"; else _ok "$u 已启用"; fi
                 fi
+                _refresh_subscription_files
                 _pause ;;
             6)
                 _select_protocol_for_users || continue
@@ -11804,7 +11808,8 @@ manage_users() {
                 db_set_user_expire "$SELECTED_CORE" "$SELECTED_PROTO" "$u" "$newe"
                 [[ $? == 0 ]] || { _err "设置失败"; _pause; continue; }
                 [[ -z "$newe" ]] || install_expire_cron
-                _mb_finish_user_change "$SELECTED_CORE" && _ok "到期日期已设为: ${newe:-永久}"
+                _mb_reload_user_change "$SELECTED_CORE" && _ok "到期日期已设为: ${newe:-永久}"
+                _refresh_subscription_files
                 _pause ;;
             7)
                 _select_protocol_for_users || continue

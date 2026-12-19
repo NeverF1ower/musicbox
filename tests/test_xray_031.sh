@@ -166,6 +166,15 @@ MB_CHECK
     svc(){ [[ "$1" == status && "$2" == "$SB_SVC" ]]; }
     if reload_config singbox >/dev/null 2>&1; then fail false-restart-success; fi
 
+    (
+        db_expired_users(){ printf '%s\n' 'singbox|socks|expired|2000-01-01'; }
+        db_set_user_enabled(){ [[ "$*" == 'singbox socks expired false' ]]; }
+        _refresh_subscription_files(){ printf 'refreshed\n' >"$tmp/refreshed"; }
+        if check_and_disable_expired >/dev/null 2>&1; then fail expiry-reload-failure-hidden; fi
+        [[ -s "$tmp/refreshed" ]] || fail stale-subscription-after-reload-failure
+    ) || exit 1
+    echo 'ok - expired users trigger subscription refresh even when the service fails to reload'
+
     site="$tmp/vless-sub.conf"
     printf 'alias %s/subscription/example/base64;\n' "$CFG" >"$site"
     cp "$site" "$tmp/original.conf"

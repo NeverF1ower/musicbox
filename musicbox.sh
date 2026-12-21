@@ -9,12 +9,13 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.2 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.3 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
 #    • Xray-core 独立服务: VLESS Encryption + Vision (XHTTP / TCP + TLS)
 #    • Tsubasa 独立服务: Yamabiko 网关 / 本地单 UDP 转发（菜单 18）
+#    • Tsubasa 加固通道: 中转机↔落地机的站点隧道，Realm 规则可经此转发（菜单 15 → 15）
 #    • Snell 独立进程: 闭源协议，保留独立二进制 + 可选 ShadowTLS 前置
 #
 #  支持协议:
@@ -39,6 +40,12 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.3
+#    • Tsubasa 升级到 300.07：修复新版 -version 输出导致的安装校验失败，新增原地升级（失败自动回退）
+#    • 网关改为 /24 + peers 多客户端（每人独立密钥与地址），旧 /30 网关可一键迁移，原客户端无需改动
+#    • 监听端口范围与客户端多路径（paths），每个客户端可单独发布 Yamabiko 订阅
+#    • Realm 新增 Tsubasa 加固通道：中转机与落地机之间跑 tsubasa-tun，远程主机填 @名称 即经通道转发
 #
 #  v0.3.2
 #    • Sing-box 默认拒绝访问内网 / 本机 / 云元数据地址（分流管理 11 可关闭），共享节点更安全
@@ -89,10 +96,10 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.2"
+readonly VERSION="0.3.3"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
-readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa"
+readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink"
 
 #───────────────────────────────────────────────────────────────────────────────
 # 脚本更新地址（保留 VLESS_* 环境变量，兼容已安装的旧版本）
@@ -12291,6 +12298,7 @@ generate_sub_files() {
         _ts_unpublish || return 1
         _warn "单独的 Yamabiko 发布已停用，请检查 HTTPS 订阅后重新开启"
     fi
+    _ts_clients_public_sync
     _ok "订阅文件已生成"
 }
 
@@ -13117,7 +13125,7 @@ _systemd_slice_dropin() {  # service
 _systemd_cpu_attach() {  # service
     [[ "$DISTRO" == alpine ]] && return 0
     _systemd_cpu_quota_saved >/dev/null || return 0
-    case "$1" in "$SB_SVC"|"$XR_SVC"|"$REALM_SVC"|"$TS_SVC"|vless-snell*) _systemd_slice_dropin "$1" ;; esac
+    case "$1" in "$SB_SVC"|"$XR_SVC"|"$REALM_SVC"|"$TS_SVC"|"$TSL_SVC"|"$TSL_SVC"-*|vless-snell*) _systemd_slice_dropin "$1" ;; esac
 }
 
 _systemd_slice_cpu_max() {
@@ -14138,9 +14146,11 @@ realm_show_rules() {
     _line
     printf '  %-4s %-8s %-34s %s\n' "序号" "本地端口" "远程地址" "备注" >&2
     _line
-    local idx listen remote remark port
+    local idx listen remote remark port via
     while IFS=$'\t' read -r idx listen remote remark; do
         port=$(_realm_listen_port "$listen")
+        via=""
+        _realm_parse_remote "$remote" && via=$(_tsl_alias_for_ip "$REALM_PARSE_HOST") && remote="$remote(@$via)"
         printf '  %-4s %-8s %-34s %s\n' "$idx" "${port:--}" "${remote:--}" "${remark:--}" >&2
     done < <(_realm_rules_tsv)
     _line
@@ -14224,8 +14234,15 @@ realm_add_rule() {
         fi
         break
     done
+    local via=""
+    _tsl_realm_hint
     while true; do
         read -rp "  远程主机/IP: " remote_host
+        if [[ "$remote_host" == @* ]]; then
+            via="${remote_host#@}"
+            remote_host=$(_tsl_resolve "$remote_host") && break
+            _err "没有名为 $via 的加固通道"; via=""; continue
+        fi
         remote_host="${remote_host#[}"; remote_host="${remote_host%]}"
         _is_valid_host "$remote_host" && break
         _err "远程主机无效"
@@ -14236,6 +14253,7 @@ realm_add_rule() {
         _err "端口必须是 1-65535"
     done
     read -rp "  备注 [可留空]: " remark
+    [[ -z "$via" ]] || remark="[经 @$via] $remark"
     _realm_append_rule "$local_port" "$remote_host" "$remote_port" "$remark" || {
         _err "写入规则失败"; return 1; }
     allow_port "$local_port" tcp
@@ -14276,9 +14294,14 @@ realm_modify_rule() {
         fi
         break
     done
+    _tsl_realm_hint
     while true; do
         read -rp "  远程主机 [$old_host]: " remote_host
         remote_host="${remote_host:-$old_host}"
+        if [[ "$remote_host" == @* ]]; then
+            remote_host=$(_tsl_resolve "$remote_host") && break
+            _err "没有该加固通道"; continue
+        fi
         remote_host="${remote_host#[}"; remote_host="${remote_host%]}"
         _is_valid_host "$remote_host" && break
         _err "远程主机无效"
@@ -14608,6 +14631,7 @@ realm_menu() {
         _item "12" "查看状态 / 日志"
         _item "13" "定时重启"
         _item "14" "卸载 Realm"
+        _item "15" "Tsubasa 加固通道 ${D}(中转⇄落地，FEC + 多路径)${NC}"
         [[ "$DISTRO" == alpine ]] && _item "u" "UDP 转发限速"
         _item "0" "返回"
         _line
@@ -14627,6 +14651,7 @@ realm_menu() {
             12) realm_show_logs ;;
             13) realm_schedule_menu ;;
             14) realm_uninstall ;;
+            15) tslink_menu; continue ;;
             u|U) manage_udp_limit --realm ;;
             0) return ;;
             *) _err "无效选择"; sleep 1; continue ;;
@@ -14638,11 +14663,21 @@ realm_menu() {
 #───────────────────────────────────────────────────────────────────────────────
 # Tsubasa 单实例。网关和单端口转发使用不同的上游程序，独立于 Sing-box 和备份库。
 #───────────────────────────────────────────────────────────────────────────────
-readonly TS_VER="1.0.0-rc.2.5"
+readonly TS_VER="300.07"
+# rc.3 起 streams 换为条带格式，不与 rc.2.x 互通；客户端低于此版本时 TCP 退回按包传输。
+readonly TS_STREAMS_MIN="1.0.0-rc.3"
 readonly TS_SVC="musicbox-tsubasa"
 readonly TS_HOME="${MUSICBOX_TEST_TS_HOME:-/opt/musicbox-tsubasa}"
 readonly TS_CONF="$TS_HOME/server.toml"
+readonly TS_PEERS="$TS_HOME/peers.toml"
 readonly TS_MARK="# Managed by musicbox: tsubasa"
+# 加固通道（tslink）：与网关相互独立的 tsubasa-tun 实例。落地端一个服务，中转端每条通道一个服务。
+readonly TSL_HOME="${MUSICBOX_TEST_TSL_HOME:-/opt/musicbox-tslink}"
+readonly TSL_SVC="musicbox-tslink"
+readonly TSL_CONF="$TSL_HOME/server.toml"
+readonly TSL_PEERS="$TSL_HOME/peers.toml"
+readonly TSL_BIN="$TSL_HOME/bin/tsubasa-tun"
+readonly TSL_MARK="# Managed by musicbox: tslink"
 
 _ts_unit() {
     if [[ "$DISTRO" == alpine ]]; then
@@ -14667,19 +14702,46 @@ _ts_os() {
     esac
 }
 
-_ts_port() {
-    [[ -r "$TS_CONF" ]] || return 1
-    sed -n 's/^listen = ":\([0-9][0-9]*\)"$/\1/p' "$TS_CONF"
+# listen = ":15300" 或 ":15300-15303"（上游最多 64 个端口）。输出 "首端口 末端口"。
+_ts_listen_range() {  # [配置文件]
+    local conf="${1:-$TS_CONF}" v a b
+    [[ -r "$conf" ]] || return 1
+    v=$(sed -n 's/^listen = ":\([0-9][0-9]*\(-[0-9][0-9]*\)\{0,1\}\)"$/\1/p' "$conf")
+    [[ -n "$v" ]] || return 1
+    a=${v%-*}; b=${v#*-}
+    _ts_valid_port "$a" && _ts_valid_port "$b" && (( a <= b && b - a < 64 )) || return 1
+    printf '%s %s\n' "$a" "$b"
 }
 
+_ts_port() {  # [配置文件]，首端口
+    local r
+    r=$(_ts_listen_range "${1:-$TS_CONF}") || return 1
+    printf '%s\n' "${r%% *}"
+}
+
+# 网关与加固通道落地端共用的保留检查：区间 [$1, $2] 与任一实例的监听范围有交集即视为占用。
 _ts_reserved() {
-    local p
-    p=$(_ts_port) || return 1
-    _is_valid_port "$p" && (( 10#$1 <= p && p <= 10#${2:-$1} ))
+    local lo="$1" hi="${2:-$1}" conf r
+    [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] || return 1
+    for conf in "$TS_CONF" "$TSL_CONF"; do
+        r=$(_ts_listen_range "$conf") || continue
+        (( 10#$lo <= ${r#* } && ${r%% *} <= 10#$hi )) && return 0
+    done
+    return 1
 }
 
 _ts_valid_port() {
     [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && _is_valid_port "$1"
+}
+
+# 解析 "15300" 或 "15300-15303"，结果写入 TS_P1 / TS_P2。
+_ts_parse_ports() {
+    TS_P1="${1%-*}"; TS_P2="${1#*-}"
+    _ts_valid_port "$TS_P1" && _ts_valid_port "$TS_P2" && (( TS_P1 <= TS_P2 && TS_P2 - TS_P1 < 64 ))
+}
+
+_ts_listen_value() {  # 首 末
+    if (( $1 == $2 )); then printf '%s\n' "$1"; else printf '%s-%s\n' "$1" "$2"; fi
 }
 
 _ts_endpoint() {
@@ -14694,23 +14756,26 @@ _ts_endpoint() {
     _fmt_hostport "$host" "$port"
 }
 
-_ts_port_free() {
-    local p="$1" conflict
-    _ts_valid_port "$p" || return 1
-    if _port_listening "$p" || { [[ -f "$REALM_CONF" ]] && _realm_port_in_config "$p"; }; then
-        _err "端口 $p 已被监听或已分配给 Realm"; return 1
-    fi
+_ts_port_free() {  # 首端口 [末端口]
+    local lo="$1" hi="${2:-$1}" p conflict
+    _ts_valid_port "$lo" && _ts_valid_port "$hi" && (( lo <= hi )) || return 1
+    _ts_reserved "$lo" "$hi" && { _err "UDP $lo-$hi 与已安装的 Tsubasa 实例重叠"; return 1; }
+    for (( p = lo; p <= hi; p++ )); do
+        if _port_listening "$p" || { [[ -f "$REALM_CONF" ]] && _realm_port_in_config "$p"; }; then
+            _err "端口 $p 已被监听或已分配给 Realm"; return 1
+        fi
+        if [[ -f "$DB_FILE" ]] && is_internal_port_occupied "$p" >/dev/null; then
+            _err "端口 $p 已被现有协议占用"; return 1
+        fi
+    done
     [[ -f "$DB_FILE" ]] || return 0
-    if is_internal_port_occupied "$p" >/dev/null; then
-        _err "端口 $p 已被现有协议占用"; return 1
-    fi
-    conflict=$(jq -r --argjson p "$p" '
+    conflict=$(jq -r --argjson lo "$lo" --argjson hi "$hi" '
         any((.singbox.hy2[]?, .singbox.tuic[]?);
             ((.hop_enable | tostring) == "1") and
-            ((.hop_start // 20000 | tonumber) <= $p) and
-            ((.hop_end // 50000 | tonumber) >= $p))' "$DB_FILE") || {
+            ((.hop_start // 20000 | tonumber) <= $hi) and
+            ((.hop_end // 50000 | tonumber) >= $lo))' "$DB_FILE") || {
         _err "无法核对现有端口跳跃配置"; return 1; }
-    [[ "$conflict" == false ]] || { _err "UDP $p 落在 HY2 / TUIC 跳跃范围内"; return 1; }
+    [[ "$conflict" == false ]] || { _err "UDP $lo-$hi 与 HY2 / TUIC 跳跃范围重叠"; return 1; }
 }
 
 # 同时查看机器和容器余量。memory.current 含页缓存，显示的是保守估计。
@@ -14760,17 +14825,24 @@ _ts_gateway_ready() {
     fi || { _err "无法访问 NAT / 转发规则，请确认 NET_ADMIN 和商家限制"; return 1; }
 }
 
+# 网段 prefix.0/24 是否空闲。skip_dev 为本实例自己的网卡（迁移时忽略它的旧路由）。
+_ts_net_free() {  # prefix [skip_dev]
+    local prefix="$1" skip="${2:-}" net="$1.0/24" routes children
+    routes=$(ip -4 route show table all match "$net") || return 1
+    children=$(ip -4 route show table all root "$net") || return 1
+    if [[ -n "$skip" ]]; then
+        routes=$(grep -Fv "dev $skip " <<<"$routes")
+        children=$(grep -Fv "dev $skip " <<<"$children")
+    fi
+    [[ -z "$children" ]] && ! grep -Ev '^(default |$)' <<<"$routes" >/dev/null
+}
+
+# 网关网段：/24 + peers，最多 64 个客户端（上游上限），客户端从 .2 起分配。
 _ts_subnet() {
-    local prefix routes children net
+    local prefix
     ip link show dev mbts0 >/dev/null 2>&1 && { _err "mbts0 已存在"; return 1; }
     for prefix in 10.233.53 172.29.253 192.168.236; do
-        net="$prefix.0/30"
-        routes=$(ip -4 route show table all match "$net") || return 1
-        children=$(ip -4 route show table all root "$net") || return 1
-        [[ -z "$children" ]] || continue
-        if ! grep -Ev '^(default |$)' <<<"$routes" >/dev/null; then
-            echo "$prefix"; return 0
-        fi
+        _ts_net_free "$prefix" && { echo "$prefix"; return 0; }
     done
     _err "找不到未占用的隧道网段，请检查已有 VPN / Docker 路由"
     return 1
@@ -14815,8 +14887,9 @@ _ts_download() {
     local dir="$1" bin="$2" arch name digest ver
     arch=$(_ts_arch) || return 1
     case "$arch" in
-        amd64) digest="749f056087f2147c1b1fb47c4bf1df308fca36837a65a9f04e0d1a03262d4d76" ;;
-        arm64) digest="6612df6cc988084ac6f6c05e28784cf204cca46c66810a2d921be6a9e69d4d3e" ;;
+        # SHA256SUMS-300.07（官方 release asset）
+        amd64) digest="e6cb9208af527d92427e191ebe1df085b7d8a20bbc3aaba981dbc5d6656bd20b" ;;
+        arm64) digest="7e025ec3ddf5ccf9955cc17d7ee2bda0b3b22396b7705a292f8eaee4d7f54db8" ;;
         *) return 1 ;;
     esac
     name="tsubasa-$TS_VER-linux-$arch"
@@ -14827,8 +14900,28 @@ _ts_download() {
     tar -xOzf "$dir/archive.tgz" "$name/$bin" >"$dir/$bin" &&
         chmod 755 "$dir/$bin" || return 1
     ver=$("$dir/$bin" -version 2>/dev/null) || return 1
-    [[ "$ver" == "$bin $TS_VER (wire protocol 1; "*" linux/$arch)" ]] || {
+    _ts_version_ok "$ver" "$bin" "$arch" || {
         _err "Tsubasa 版本或架构与官方发布包不一致"; return 1; }
+}
+
+# 300.xx 起 -version 末尾追加 "; fec <内核>"，如
+#   tsubasa-tun 300.07 (wire protocol 1; go1.27.3 linux/amd64; fec gfni512)
+# 线协议仍为 1。两种格式都接受，其余部分严格匹配。
+_ts_version_ok() {  # 输出 程序名 架构
+    local ver="$1" bin="$2" arch="$3"
+    case "$ver" in
+        "$bin $TS_VER (wire protocol 1; "*" linux/$arch)") return 0 ;;
+        "$bin $TS_VER (wire protocol 1; "*" linux/$arch; "*")") return 0 ;;
+    esac
+    return 1
+}
+
+_ts_bin_version() {  # 程序路径 -> 发布号（如 300.07 或 1.0.0-rc.2.5）
+    local out
+    [[ -x "$1" ]] || return 1
+    out=$("$1" -version 2>/dev/null) || return 1
+    out=${out#* }; out=${out%% *}
+    [[ "$out" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] && printf '%s\n' "$out"
 }
 
 # 密码只写入 0600 配置，不作为命令行参数、服务环境或日志内容。
@@ -14838,44 +14931,107 @@ _ts_profiles() {
     [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
     {
         printf '%s\n' "$TS_MARK"
-        printf 'listen = ":%s"\npassword = "%s"\nfec = %s\nobfs = true\n' "$port" "$key" "$fec"
+        printf 'listen = ":%s"\n' "$port"
         if [[ "$mode" == tun ]]; then
-            printf 'mode = "server"\ntun = "mbts0"\ntun-addr = "%s.1/30"\ngateway = true\nstreams = true\n' "$target"
+            # 网关不写共享密码：只服务 peers.toml 中列出的客户端，各自的密钥只能使用各自的地址。
+            printf 'fec = %s\nobfs = true\n' "$fec"
+            printf 'mode = "server"\ntun = "mbts0"\ntun-addr = "%s.1/24"\ngateway = true\nstreams = true\npeers = "%s"\n' \
+                "$target" "$TS_PEERS"
         else
+            printf 'password = "%s"\nfec = %s\nobfs = true\n' "$key" "$fec"
             printf 'upstream = "127.0.0.1:%s"\n' "$target"
         fi
     } >"$dir/server.toml" || return 1
     if [[ "$mode" == tun ]]; then
-        cat >"$dir/yamabiko.toml" <<EOF
-password = "$key"
-exits = ["musicbox=$endpoint"]
-tun-addr = "$target.2/30"
-transport = "udp"
-paths = 1
-
-[fec]
-enabled = $fec
-
-[obfs]
-enabled = true
-
-[streams]
-tcp = true
-udp = false
-EOF
+        { printf '%s\n' "# Managed by musicbox: tsubasa peers"; _ts_peer_block default "$key" "$target.2"; } >"$dir/peers.toml" &&
+            _ts_client_toml "$key" "$endpoint" "$target.2/24" "$fec" "${TS_PATHS:-1}" >"$dir/yamabiko.toml"
     else
         # 此版 tsubasa-client 不支持 -config。客户端在本机交互输入密钥即可。
         printf '服务器地址 %s\n密钥 %s\n本地客户端示例（Bash，按需调整 15301）\n' "$endpoint" "$key" &&
         printf '%s\n' 'read -rsp "请输入密钥 " TSUBASA_PASSWORD; echo' \
             "TSUBASA_PASSWORD=\"\$TSUBASA_PASSWORD\" tsubasa-client -listen 127.0.0.1:15301 -server $endpoint -obfs -fec=$fec" \
-            'unset TSUBASA_PASSWORD'
+            'unset TSUBASA_PASSWORD' \
+            '注意：tsubasa-client 一次只服务一个本地程序，多个来源同时发送时只有一个能收到回包，不能用作多用户中转。' \
+            '多用户中转请用 Realm 菜单中的「Tsubasa 加固通道」。'
     fi >"$dir/client.txt"
+}
+
+_ts_peer_block() {  # 名称 密钥 内网IP
+    printf '\n[%s]\npassword = "%s"\nips = ["%s"]\n' "$1" "$2" "$3"
+}
+
+# Yamabiko 客户端配置。网关的 streams 需客户端 ≥ rc.3，否则 TCP 退回按包传输。
+_ts_client_toml() {  # 密钥 端点 tun-addr fec paths
+    printf 'password = "%s"\nexits = ["musicbox=%s"]\ntun-addr = "%s"\ntransport = "udp"\npaths = %s\n' "$1" "$2" "$3" "$5"
+    printf '\n[fec]\nenabled = %s\n\n[obfs]\nenabled = true\n\n[streams]\ntcp = true\nudp = false\n' "$4"
 }
 
 # 仅支持脚本管理的网关。始终使用客户端的外部地址，不能从 listen 推算 NAT 映射。
 _ts_gateway_profile() {
     _ts_owned && [[ -f "$TS_HOME/yamabiko.toml" && ! -L "$TS_HOME/yamabiko.toml" ]] &&
         grep -Fxq 'mode = "server"' "$TS_CONF"
+}
+
+# shellcheck disable=SC2120  # 参数可选，默认网关
+_ts_peers_mode() {  # [服务配置 peers文件]
+    local conf="${1:-$TS_CONF}" peers="${2:-$TS_PEERS}"
+    grep -Fxq "peers = \"$peers\"" "$conf" 2>/dev/null && [[ -f "$peers" && ! -L "$peers" ]]
+}
+
+# 读取 peers.toml 中某个客户端的字段：password，或 ip（ips 的第一项）。不 source、不 eval。
+_ts_peer_get() {  # 文件 名称 password|ip
+    awk -v want="[$2]" -v field="$3" '
+        /^\[/ { inside = ($0 == want); next }
+        inside && field == "password" && /^password = "[0-9a-f]+"$/ {
+            v = $0; sub(/^password = "/, "", v); sub(/"$/, "", v); print v; exit }
+        inside && field == "ip" && /^ips = \["[0-9.]+"/ {
+            v = $0; sub(/^ips = \["/, "", v); sub(/".*$/, "", v); print v; exit }' "$1"
+}
+
+_ts_peer_names() {  # 文件
+    [[ -f "$1" ]] || return 0
+    sed -n 's/^\[\([a-z0-9][a-z0-9-]*\)\]$/\1/p' "$1"
+}
+
+_ts_peer_del() {  # 文件 名称（原子替换）
+    local file="$1" name="$2" tmp
+    tmp=$(mktemp "$file.XXXXXX") || return 1
+    awk -v want="[$name]" '
+        /^\[/ { skip = ($0 == want) }
+        !skip { print }' "$file" | cat -s >"$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$file" || {
+        rm -f "$tmp"; return 1; }
+}
+
+# 下一个空闲的 .N（2–254），排除 peers 中已分配的地址。上游一个服务端最多 64 个客户端。
+_ts_peer_next_ip() {  # 文件 前缀
+    local file="$1" prefix="$2" used n
+    used=$(sed -n 's/^ips = \["\([0-9.]*\)".*$/\1/p' "$file" 2>/dev/null)
+    (( $(grep -c . <<<"$used") < 64 )) || return 1
+    for (( n = 2; n <= 254; n++ )); do
+        grep -Fxq "$prefix.$n" <<<"$used" || { echo "$prefix.$n"; return 0; }
+    done
+    return 1
+}
+
+_ts_valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,15}$ ]]; }
+
+# 网关前缀（a.b.c）与掩码（24 或旧版 30）。
+_ts_gateway_net() {
+    sed -n 's/^tun-addr = "\([0-9.]*\)\.1\/\(24\|30\)"$/\1 \2/p' "$TS_CONF"
+}
+
+# 某客户端的密钥：peers 模式读 peers.toml，旧版单客户端网关读共享密码。
+_ts_client_key() {  # 名称
+    if _ts_peers_mode; then
+        _ts_peer_get "$TS_PEERS" "$1" password
+    elif [[ "$1" == default ]]; then
+        sed -n 's/^password = "\([0-9a-f]\{64\}\)"$/\1/p' "$TS_CONF"
+    fi
+}
+
+# default 沿用原有的顶层文件，其余客户端放在 clients/<名称>/。
+_ts_client_dir() {  # 名称
+    if [[ "$1" == default ]]; then printf '%s\n' "$TS_HOME"; else printf '%s/clients/%s\n' "$TS_HOME" "$1"; fi
 }
 
 _ts_bridge_port() {
@@ -14891,23 +15047,28 @@ _ts_bridge_port() {
 # 不 source 配置，不将密码作为外部命令参数，也不把 TOML 放到 Nginx 目录。
 _ts_export() (
     umask 077
-    local cfg="$TS_HOME/yamabiko.toml" key ep fec ip prefix port uri stage file url
+    local name="${1:-default}" cdir cfg key ep fec ip mask net prefix port uri stage file url paths
     _ts_gateway_profile || { _err "仅 Yamabiko 网关支持订阅，单端口 UDP 转发请使用 client.txt"; return 1; }
+    cdir=$(_ts_client_dir "$name"); cfg="$cdir/yamabiko.toml"
+    [[ -f "$cfg" && ! -L "$cfg" ]] || { _err "找不到客户端 $name 的配置"; return 1; }
     port=$(_ts_bridge_port) || return 1
+    net=$(_ts_gateway_net); prefix=${net% *}; mask=${net#* }
     key=$(sed -n 's/^password = "\([a-f0-9]*\)"$/\1/p' "$cfg")
     ep=$(sed -n 's/^exits = \["musicbox=\([^"]*\)"\]$/\1/p' "$cfg")
-    ip=$(sed -n 's/^tun-addr = "\([0-9.]*\)\/30"$/\1/p' "$cfg")
+    ip=$(sed -n 's/^tun-addr = "\([0-9.]*\)\/\(24\|30\)"$/\1/p' "$cfg")
+    paths=$(sed -n 's/^paths = \([1-8]\)$/\1/p' "$cfg")
     fec=$(sed -n 's/^fec = \(.*\)$/\1/p' "$TS_CONF")
-    prefix=${ip%.2}
-    [[ "$key" =~ ^[0-9a-f]{64}$ && "$key" == "$(sed -n 's/^password = "\([^"]*\)"$/\1/p' "$TS_CONF")" &&
-       "$ep" == *:* && "$ip" == "$prefix.2" && ( "$fec" == true || "$fec" == false ) ]] &&
-        _is_valid_ipv4 "$ip" && grep -Fxq "tun-addr = \"$prefix.1/30\"" "$TS_CONF" &&
+    [[ -n "$prefix" && "$key" =~ ^[0-9a-f]{64}$ && "$key" == "$(_ts_client_key "$name")" &&
+       "$ep" == *:* && "$ip" == "$prefix".* && "$paths" =~ ^[1-8]$ &&
+       ( "$fec" == true || "$fec" == false ) ]] &&
+        _is_valid_ipv4 "$ip" && grep -Fxq "tun-addr = \"$prefix.1/$mask\"" "$TS_CONF" &&
         grep -Fxq 'obfs = true' "$TS_CONF" &&
         [[ "$ep" == "$(_ts_endpoint "${ep%:*}" "${ep##*:}")" ]] || {
-            _err "网关与客户端参数缺失或不匹配，请检查公网端点、密钥和隧道地址"; return 1; }
+            _err "网关与客户端 $name 的参数缺失或不匹配，请检查公网端点、密钥和隧道地址"; return 1; }
     # Yamabiko 将 obfs=none 作为关闭。上游允许双方使用不同的发送前缀。
     uri="tsubasa://$key@$ep?transport=udp&obfs=tls#Tsubasa-${ep//[\[\]]/}"
-    stage=$(mktemp -d "$TS_HOME/.export.XXXXXX") || return 1
+    [[ "$name" == default ]] || uri="${uri}-$name"
+    stage=$(mktemp -d "$cdir/.export.XXXXXX") || return 1
     trap 'rm -rf -- "$stage"' EXIT
     printf '%s\n' "$uri" >"$stage/yamabiko.txt" || return 1
     for file in yamabiko-nodes.toml yamabiko-socks.toml; do
@@ -14917,14 +15078,15 @@ _ts_export() (
             else
                 printf 'socks-listen = "127.0.0.1:%s"\npassword = "%s"\nexits = ["musicbox=%s"]\n' "$port" "$key" "$ep"
             fi
-            printf 'tun-addr = "%s/30"\ntransport = "udp"\npaths = 1\n\n[fec]\nenabled = %s\n\n[obfs]\nenabled = true\n\n[streams]\ntcp = true\nudp = false\n' "$ip" "$fec"
+            printf 'tun-addr = "%s/%s"\ntransport = "udp"\npaths = %s\n\n[fec]\nenabled = %s\n\n[obfs]\nenabled = true\n\n[streams]\ntcp = true\nudp = false\n' \
+                "$ip" "$mask" "$paths" "$fec"
         } >"$stage/$file" || return 1
     done
-    if url=$(_ts_public_url); then
+    if url=$(_ts_public_url "$name"); then
         printf '\n[subscription]\nurl = "%s"\nnodes = ["%s"]\n' "$url" "$uri" >>"$stage/yamabiko-nodes.toml" || return 1
     fi
     for file in yamabiko.txt yamabiko-nodes.toml yamabiko-socks.toml; do
-        chmod 600 "$stage/$file" && mv -f "$stage/$file" "$TS_HOME/$file" || return 1
+        chmod 600 "$stage/$file" && mv -f "$stage/$file" "$cdir/$file" || return 1
     done
 )
 
@@ -14967,10 +15129,15 @@ _ts_sub_disable() {
     _ok "已从 Clash 移除本机入口"
 }
 
-# 专用令牌不写入常规订阅或 Nginx 配置。HTTPS 路由只匹配一个固定长度的文件名。
-_ts_public_state() {
-    [[ -f "$TS_HOME/sub.token" && ! -L "$TS_HOME/sub.token" ]] || return 1
-    read -r ts_uuid ts_token <"$TS_HOME/sub.token" &&
+# 专用令牌不写入常规订阅或 Nginx 配置。HTTPS 路由只匹配一个固定长度的文件名，
+# 每个客户端各有一个令牌，路由无需改动。default 的令牌仍在 $TS_HOME/sub.token。
+_ts_token_file() { printf '%s/sub.token\n' "$(_ts_client_dir "${1:-default}")"; }
+
+_ts_public_state() {  # [客户端名]
+    local f
+    f=$(_ts_token_file "${1:-default}")
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    read -r ts_uuid ts_token <"$f" &&
         [[ "$ts_uuid" =~ ^[a-fA-F0-9-]{16,64}$ && "$ts_token" =~ ^[a-f0-9]{64}$ ]]
 }
 
@@ -14983,33 +15150,48 @@ _ts_public_base() {
     printf 'https://%s/sub/%s/yamabiko' "$(_fmt_hostport "$host" "$sub_port")" "$sub_uuid"
 }
 
-_ts_public_url() {
+_ts_public_url() {  # [客户端名]
     local ts_uuid ts_token base
-    _ts_public_state && base=$(_ts_public_base) && [[ "$base" == */sub/"$ts_uuid"/yamabiko ]] || return 1
+    _ts_public_state "${1:-default}" && base=$(_ts_public_base) && [[ "$base" == */sub/"$ts_uuid"/yamabiko ]] || return 1
     printf '%s/%s\n' "$base" "$ts_token"
 }
 
-_ts_unpublish() {
-    local ts_uuid ts_token
-    [[ -f "$TS_HOME/sub.token" ]] || return 0
-    _ts_public_state || { _err "原生订阅令牌文件异常，请检查 $TS_HOME/sub.token"; return 1; }
-    rm -f "$CFG/subscription/$ts_uuid/yamabiko-$ts_token.txt" "$TS_HOME/sub.token" || return 1
+_ts_unpublish() {  # [客户端名]
+    local name="${1:-default}" ts_uuid ts_token f cdir
+    f=$(_ts_token_file "$name"); cdir=$(_ts_client_dir "$name")
+    [[ -f "$f" ]] || return 0
+    _ts_public_state "$name" || { _err "原生订阅令牌文件异常，请检查 $f"; return 1; }
+    rm -f "$CFG/subscription/$ts_uuid/yamabiko-$ts_token.txt" "$f" || return 1
     # 更新离线配置，清除不再使用的 URL。
-    _ts_export >/dev/null 2>&1 || rm -f "$TS_HOME/yamabiko-nodes.toml"
-    _ok "已撤销 Yamabiko 订阅链接，已下载的密钥仍有效"
+    [[ ! -d "$cdir" ]] || _ts_export "$name" >/dev/null 2>&1 || rm -f "$cdir/yamabiko-nodes.toml"
+    _ok "已撤销 $name 的 Yamabiko 订阅链接，已下载的密钥仍有效"
 }
 
-_ts_public_sync() (
-    local ts_uuid ts_token dir tmp
-    _ts_public_state && _ts_public_url >/dev/null || return 1
+_ts_public_sync() (  # [客户端名]
+    local name="${1:-default}" ts_uuid ts_token dir tmp cdir
+    cdir=$(_ts_client_dir "$name")
+    _ts_public_state "$name" && _ts_public_url "$name" >/dev/null || return 1
     dir="$CFG/subscription/$ts_uuid"
-    [[ -d "$dir" && ! -L "$dir" && -s "$TS_HOME/yamabiko.txt" ]] || return 1
+    [[ -d "$dir" && ! -L "$dir" && -s "$cdir/yamabiko.txt" ]] || return 1
     # 暂存目录不可遍历，避免在公开目录中出现可猜测的临时文件。
     tmp=$(mktemp -d "$CFG/subscription/.yamabiko.XXXXXX") || return 1
     trap 'rm -rf -- "$tmp"' EXIT
-    install -m 644 "$TS_HOME/yamabiko.txt" "$tmp/node" &&
+    install -m 644 "$cdir/yamabiko.txt" "$tmp/node" &&
         mv -f "$tmp/node" "$dir/yamabiko-$ts_token.txt"
 )
+
+# 订阅刷新后同步其余客户端的发布文件；订阅地址变了就撤销，避免旧链接继续可用。
+_ts_clients_public_sync() {
+    local n
+    _ts_gateway_profile && _ts_peers_mode || return 0
+    while IFS= read -r n; do
+        [[ -n "$n" && "$n" != default && -f "$(_ts_token_file "$n")" ]] || continue
+        if ! _ts_export "$n" >/dev/null 2>&1 || ! _ts_public_sync "$n"; then
+            _ts_unpublish "$n" >/dev/null 2>&1 || :
+            _warn "客户端 $n 的 Yamabiko 链接已停用，请检查 HTTPS 订阅后重新发布"
+        fi
+    done < <(_ts_peer_names "$TS_PEERS")
+}
 
 _ts_nginx_route() (
     local uuid="$1" port="$2" dir="$CFG/subscription/$1" conf line tmp
@@ -15034,38 +15216,42 @@ _ts_nginx_route() (
     fi
 )
 
-_ts_publish() {
-    local token url
+_ts_publish() {  # [客户端名]
+    local name="${1:-default}" token url f
     _ts_gateway_profile || { _err "仅 Yamabiko 网关支持订阅"; return 1; }
+    [[ "$name" == default ]] || _ts_peer_get "$TS_PEERS" "$name" ip | grep -q . || {
+        _err "没有名为 $name 的客户端"; return 1; }
     _ts_public_base >/dev/null || {
         _err "请先在主菜单 6 启用 HTTPS 订阅，并使用客户端信任的证书"; return 1; }
     _ts_nginx_route "$sub_uuid" "$sub_port" || return 1
-    if [[ ! -f "$TS_HOME/sub.token" ]]; then
+    f=$(_ts_token_file "$name")
+    if [[ ! -f "$f" ]]; then
         token=$(openssl rand -hex 32) && [[ "$token" =~ ^[a-f0-9]{64}$ ]] || return 1
-        (umask 077; printf '%s %s\n' "$sub_uuid" "$token" >"$TS_HOME/sub.token") || return 1
+        (umask 077; printf '%s %s\n' "$sub_uuid" "$token" >"$f") || return 1
     fi
-    if ! url=$(_ts_public_url) || ! _ts_export || ! _ts_public_sync; then
-        _ts_unpublish
+    if ! url=$(_ts_public_url "$name") || ! _ts_export "$name" || ! _ts_public_sync "$name"; then
+        _ts_unpublish "$name"
         _err "发布失败，已尝试撤销专用链接"
         return 1
     fi
-    _info "Yamabiko 专用 HTTPS 订阅（链接含凭据，请勿分享）"
+    _info "$name 的 Yamabiko 专用 HTTPS 订阅（链接含凭据，请勿分享给其他人）"
     printf '  %s\n' "$url" >&2
-    _info "NAT 机器请检查外部 TCP 端口。客户端可直接用 $TS_HOME/yamabiko-nodes.toml"
+    _info "NAT 机器请检查外部 TCP 端口。客户端也可直接用 $(_ts_client_dir "$name")/yamabiko-nodes.toml"
 }
 
-_ts_write_service() {
-    local bin="$1"
+# 网关 / 转发与加固通道共用的服务文件模板。密码只在 0600 配置中，服务环境清空 TSUBASA_PASSWORD。
+_tsx_service_text() {  # 服务名 描述 程序 配置 标记 日志
+    local svc="$1" desc="$2" bin="$3" conf="$4" mark="$5" log="$6"
     if [[ "$DISTRO" == alpine ]]; then
         cat <<EOF
 #!/sbin/openrc-run
-$TS_MARK
-name="Musicbox Tsubasa"
-command="$TS_HOME/$bin"
-command_args="-config $TS_CONF"
+$mark
+name="$desc"
+command="$bin"
+command_args="-config $conf"
 command_background="yes"
-pidfile="/run/$TS_SVC.pid"
-error_log="$TS_HOME/service.log"
+pidfile="/run/$svc.pid"
+error_log="$log"
 unset TSUBASA_PASSWORD
 depend() {
     need net localmount
@@ -15074,9 +15260,9 @@ depend() {
 EOF
     else
         cat <<EOF
-$TS_MARK
+$mark
 [Unit]
-Description=Musicbox Tsubasa
+Description=$desc
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=120
@@ -15086,7 +15272,7 @@ StartLimitBurst=3
 Type=simple
 UMask=0077
 Environment=TSUBASA_PASSWORD=
-ExecStart=$TS_HOME/$bin -config $TS_CONF
+ExecStart=$bin -config $conf
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=30
@@ -15098,6 +15284,10 @@ EOF
     fi
 }
 
+_ts_write_service() {
+    _tsx_service_text "$TS_SVC" "Musicbox Tsubasa" "$TS_HOME/$1" "$TS_CONF" "$TS_MARK" "$TS_HOME/service.log"
+}
+
 _ts_owned() {
     local unit
     unit=$(_ts_unit)
@@ -15106,19 +15296,24 @@ _ts_owned() {
         grep -Fxq "$TS_MARK" "$unit" && grep -Fxq "$TS_MARK" "$TS_CONF"
 }
 
-_ts_pid() {
-    local pid
+_tsx_pid() {  # 服务名 期望的程序路径...
+    local svc="$1" pid exe want
+    shift
     if [[ "$DISTRO" == alpine ]]; then
-        [[ -r "/run/$TS_SVC.pid" ]] && read -r pid <"/run/$TS_SVC.pid" || return 1
+        [[ -r "/run/$svc.pid" ]] && read -r pid <"/run/$svc.pid" || return 1
     else
-        pid=$(systemctl show "$TS_SVC" -p MainPID --value 2>/dev/null) || return 1
+        pid=$(systemctl show "$svc" -p MainPID --value 2>/dev/null) || return 1
     fi
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null || return 1
-    case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
-        "$TS_HOME/tsubasa-tun"|"$TS_HOME/tsubasa-server") printf '%s\n' "$pid" ;;
-        *) return 1 ;;
-    esac
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
+    exe=${exe% (deleted)}   # 原地升级后、重启前，旧进程的 exe 显示为 (deleted)
+    for want in "$@"; do
+        [[ "$exe" == "$want" ]] && { printf '%s\n' "$pid"; return 0; }
+    done
+    return 1
 }
+
+_ts_pid() { _tsx_pid "$TS_SVC" "$TS_HOME/tsubasa-tun" "$TS_HOME/tsubasa-server"; }
 
 _ts_healthy() {
     local pid port
@@ -15140,12 +15335,27 @@ _ts_start() {
     return 1
 }
 
+_ts_bin_name() {
+    if [[ -f "$TS_HOME/tsubasa-tun" ]]; then echo tsubasa-tun; else echo tsubasa-server; fi
+}
+
 _ts_status() {
-    local pid bin
+    local pid bin range cur n
     _ts_owned || { _info "Tsubasa 未安装或文件不完整"; return 1; }
-    bin=tsubasa-server
-    [[ -f "$TS_HOME/tsubasa-tun" ]] && bin=tsubasa-tun
-    _info "$bin，内部 UDP $(_ts_port)，$(grep '^fec = ' "$TS_CONF")"
+    bin=$(_ts_bin_name)
+    range=$(_ts_listen_range) || range="?"
+    cur=$(_ts_bin_version "$TS_HOME/$bin") || cur="未知"
+    _info "$bin $cur，内部 UDP ${range/ /-}，$(grep '^fec = ' "$TS_CONF")"
+    [[ "$cur" == "$TS_VER" ]] || _warn "脚本内置版本为 $TS_VER，可执行 mb --tsubasa upgrade 原地升级"
+    if _ts_gateway_profile; then
+        if _ts_peers_mode; then
+            n=$(_ts_peer_names "$TS_PEERS" | grep -c .)
+            _info "多客户端网关：$n 个客户端（上限 64），查看详情用 mb --tsubasa clients"
+        else
+            _info "旧版单客户端网关（/30），可执行 mb --tsubasa migrate 迁移为多客户端，原客户端无需改动"
+        fi
+        _info "streams（TCP 按流传输）需 Yamabiko ≥ $TS_STREAMS_MIN，建议与服务端同为 $TS_VER"
+    fi
     if pid=$(_ts_pid); then
         _info "PID $pid，以下为本次运行的内存数据"
         awk '/^VmRSS:|^VmHWM:|^Threads:/ {print "  " $0}' "/proc/$pid/status" >&2
@@ -15163,7 +15373,7 @@ _ts_logs() {
 }
 
 _ts_remove_files() {
-    local unit
+    local unit n
     unit=$(_ts_unit)
     if [[ -e "$unit" || -L "$unit" ]]; then
         [[ ! -L "$unit" ]] && grep -Fxq "$TS_MARK" "$unit" || return 1
@@ -15179,9 +15389,16 @@ _ts_remove_files() {
             systemctl daemon-reload || return 1
         fi
     fi
+    if [[ -f "$TS_PEERS" ]]; then
+        while IFS= read -r n; do
+            [[ -n "$n" && "$n" != default ]] || continue
+            _ts_unpublish "$n" >/dev/null 2>&1 || :
+        done < <(_ts_peer_names "$TS_PEERS")
+    fi
     _ts_unpublish || return 1
-    rm -f "$TS_CONF" "$TS_HOME"/{tsubasa-tun,tsubasa-server,yamabiko.toml,client.txt,service.log} || return 1
-    rm -f "$TS_HOME"/{yamabiko.txt,yamabiko-socks.toml,yamabiko-nodes.toml,clash.port,clash.port.new} || return 1
+    [[ ! -d "$TS_HOME/clients" || -L "$TS_HOME/clients" ]] || rm -rf -- "$TS_HOME/clients" || return 1
+    rm -f "$TS_CONF" "$TS_PEERS" "$TS_HOME"/{tsubasa-tun,tsubasa-server,tsubasa-tun.prev,tsubasa-server.prev,yamabiko.toml,client.txt,service.log} || return 1
+    rm -f "$TS_HOME"/{yamabiko.txt,yamabiko-socks.toml,yamabiko-nodes.toml,clash.port,clash.port.new,.peers.bak} || return 1
     rmdir "$TS_HOME" 2>/dev/null || _warn "保留了含其他文件的 $TS_HOME"
     return 0
 }
@@ -15194,12 +15411,19 @@ _ts_activate() {
     _ts_write_service "$bin" >"$dir/unit" &&
         install -m 755 "$dir/$bin" "$TS_HOME/$bin" &&
         install -m 600 "$dir/server.toml" "$TS_CONF" &&
-        install -m 600 "$dir/$client" "$TS_HOME/$client" &&
-        _atomic_install_file "$dir/unit" "$unit" "$perm" || return 1
+        install -m 600 "$dir/$client" "$TS_HOME/$client" || return 1
+    if [[ "$bin" == tsubasa-tun ]]; then
+        install -m 600 "$dir/peers.toml" "$TS_PEERS" || return 1
+    fi
+    _atomic_install_file "$dir/unit" "$unit" "$perm" || return 1
     if [[ "$DISTRO" != alpine ]]; then
         _systemd_cpu_attach "$TS_SVC" && systemctl daemon-reload || return 1
     fi
     _ts_start start && svc enable "$TS_SVC" && _ts_healthy
+}
+
+_ts_allow_ports() {  # 首 末
+    if (( $1 == $2 )); then allow_port "$1" udp; else allow_port "$1:$2" udp; fi
 }
 
 _ts_deploy() (
@@ -15223,10 +15447,12 @@ _ts_deploy() (
         return 1
     fi
     pending=false
-    _ok "Tsubasa 已安装并设为开机启动，VPS 监听 UDP $port，客户端连接 $endpoint"
+    _ts_allow_ports "${port%-*}" "${port#*-}"
+    _ok "Tsubasa $TS_VER 已安装并设为开机启动，VPS 监听 UDP $port，客户端连接 $endpoint"
     _info "请确保商家 UDP 映射、安全组和主机防火墙已允许该端口。菜单 3 查看客户端配置。"
     if [[ "$mode" == tun ]]; then
         _ts_export || _warn "本地节点文件生成失败，可使用 mb --tsubasa sub 重试"
+        _info "菜单 17 可为每位使用者单独添加客户端（独立密钥），最多 64 个。"
         _info "菜单 10 可将本机 Yamabiko 入口并入 Clash，菜单 11 单独发布原生订阅。"
     fi
 )
@@ -15238,8 +15464,9 @@ _ts_install() (
     _ts_arch >/dev/null && _ts_os || {
         _err "支持 Debian / Ubuntu + systemd 或 Alpine + OpenRC，限 x86_64 / aarch64"; return 1; }
     _ts_resources || _ask_yes "已知低内存风险，仍要继续安装?" || return 1
-    _item 1 "Yamabiko 网关（单客户端，需 TUN、NET_ADMIN 和 IPv4 出口）"
-    _item 2 "转发本机单个 UDP 服务（无需 TUN，仅供 tsubasa-client）"
+    _item 1 "Yamabiko 网关（多客户端，需 TUN、NET_ADMIN 和 IPv4 出口）"
+    _item 2 "转发本机单个 UDP 服务（无需 TUN，仅供单个 tsubasa-client）"
+    _info "中转机与落地机之间的多用户加固请用 Realm 菜单 15 →「Tsubasa 加固通道」。"
     read -rp "  模式 [1，0 返回]: " choice || return 1
     case "${choice:-1}" in
         1) mode=tun ;;
@@ -15248,33 +15475,244 @@ _ts_install() (
         *) _err "无效模式"; return 1 ;;
     esac
     _info "NAT 机必须有商家分配的 UDP 映射。仅有 TCP 映射无法使用这两种模式。"
-    read -rp "  VPS 内部 UDP 监听端口 [15300]: " port || return 1
-    port="${port:-15300}"
-    _ts_valid_port "$port" || { _err "请填 1–65535，不带前导零"; return 1; }
+    _info "可填端口范围（如 15300-15303，最多 64 个）：客户端会在各端口间挑选丢包最少的路径，单个端口被封也能换口。"
+    read -rp "  VPS 内部 UDP 监听端口或范围 [15300]: " port || return 1
+    _ts_parse_ports "${port:-15300}" || { _err "请填 1–65535 的端口，或不超过 64 个端口的范围"; return 1; }
     read -rp "  客户端访问的公网 IP 或域名（不含端口）: " host || return 1
-    read -rp "  公网 UDP 端口 [$port]: " public || return 1
-    public="${public:-$port}"
+    if (( TS_P2 > TS_P1 )); then
+        _info "端口范围要求公网端口与内部端口一致（NAT 机须 1:1 映射整段端口），公网端口取 $TS_P1"
+        public=$TS_P1
+    else
+        read -rp "  公网 UDP 端口 [$TS_P1]: " public || return 1
+        public="${public:-$TS_P1}"
+    fi
     if [[ "$mode" == relay ]]; then
         read -rp "  目标服务端口（仅转发至 127.0.0.1）: " target || return 1
-        _ts_valid_port "$target" && [[ "$target" != "$port" ]] || {
-            _err "目标端口无效或与监听端口相同"; return 1; }
+        _ts_valid_port "$target" && ! (( TS_P1 <= target && target <= TS_P2 )) || {
+            _err "目标端口无效或落在监听范围内"; return 1; }
+    else
+        read -rp "  客户端多路径数 paths（1–8，丢包严重的线路建议 2–4）[2]: " TS_PATHS || return 1
+        TS_PATHS="${TS_PATHS:-2}"
+        [[ "$TS_PATHS" =~ ^[1-8]$ ]] || { _err "paths 请填 1–8"; return 1; }
     fi
     _ask_yes "关闭 FEC 以减少冗余流量和运算开销?（默认启用）" && fec=false
-    _info "将安装官方 v$TS_VER 非商业授权版，按需安装依赖，启用独立服务。"
+    _info "将安装官方 $TS_VER 非商业授权版，按需安装依赖，启用独立服务。"
     [[ "$mode" != tun ]] || _warn "运行时将创建 mbts0、开启 IPv4 转发并添加 NAT 规则，正常停止时由上游撤回。"
     _ask_yes "确认安装?" || return 0
     _ts_deps "$mode" || { _err "依赖安装失败"; return 1; }
     endpoint=$(_ts_endpoint "$host" "$public") || { _err "公网地址或端口无效"; return 1; }
-    _ts_port_free "$port" || return 1
+    _ts_port_free "$TS_P1" "$TS_P2" || return 1
     if [[ "$mode" == tun ]]; then
         _ts_gateway_ready || return 1
         target=$(_ts_subnet) || return 1
-        _info "隧道使用 $target.0/30，请确认客户端网络也无冲突"
+        _info "隧道使用 $target.0/24，请确认客户端网络也无冲突"
     elif ! ss -H -lun "sport = :$target" | grep -q .; then
         _warn "暂未检测到 UDP $target，请确认目标服务已开启并监听本机回环地址"
     fi
-    _ts_deploy "$mode" "$port" "$endpoint" "$target" "$fec"
+    _ts_deploy "$mode" "$(_ts_listen_value "$TS_P1" "$TS_P2")" "$endpoint" "$target" "$fec"
 )
+
+#───────────────────────────────────────────────────────────────────────────────
+# 原地升级：先下载校验到暂存目录，再替换程序并重启；健康检查不过就换回旧程序。
+#───────────────────────────────────────────────────────────────────────────────
+_ts_upgrade_main() (
+    local bin cur dir running=false
+    _ts_owned || return 0
+    bin=$(_ts_bin_name)
+    cur=$(_ts_bin_version "$TS_HOME/$bin") || cur="未知"
+    if [[ "$cur" == "$TS_VER" ]]; then _info "$bin 已是 $TS_VER"; return 0; fi
+    dir=$(mktemp -d "${TS_HOME}.stage.XXXXXX") || return 1
+    trap 'rm -rf -- "$dir"' EXIT
+    _ts_download "$dir" "$bin" || { _err "下载或校验失败，现有服务未改动"; return 1; }
+    _ts_pid >/dev/null && running=true
+    cp -p "$TS_HOME/$bin" "$TS_HOME/$bin.prev" &&
+        install -m 755 "$dir/$bin" "$TS_HOME/$bin.new" &&
+        mv -f "$TS_HOME/$bin.new" "$TS_HOME/$bin" || { _err "替换程序失败"; return 1; }
+    if [[ "$running" != true ]]; then
+        rm -f "$TS_HOME/$bin.prev"
+        _ok "$bin $cur → $TS_VER（服务原本未运行，保持停止）"; return 0
+    fi
+    if _ts_start restart; then
+        rm -f "$TS_HOME/$bin.prev"
+        _ok "$bin $cur → $TS_VER，服务运行正常"
+        [[ "$bin" != tsubasa-tun ]] ||
+            _info "请同步升级 Yamabiko（≥ $TS_STREAMS_MIN，建议 $TS_VER），否则 TCP 不走 streams，只按包传输"
+        return 0
+    fi
+    _err "新版本未通过健康检查，换回 $cur"
+    mv -f "$TS_HOME/$bin.prev" "$TS_HOME/$bin" && _ts_start restart
+    return 1
+)
+
+_ts_upgrade() {
+    local rc=0
+    _ts_owned || [[ -x "$TSL_BIN" ]] || { _info "未安装 Tsubasa 或加固通道"; return 0; }
+    _ts_arch >/dev/null || return 1
+    _ts_deps relay || { _err "依赖安装失败"; return 1; }
+    _ts_upgrade_main || rc=1
+    _tsl_upgrade || rc=1
+    return $rc
+}
+
+#───────────────────────────────────────────────────────────────────────────────
+# 旧版单客户端网关（/30 + 共享密码）迁移为 /24 + peers。原客户端的密钥与 .2 地址保留为 default，
+# 已在 300.07 实测：未改动的 /30 客户端仍可连接新网关。
+#───────────────────────────────────────────────────────────────────────────────
+_ts_migrate() (
+    local net prefix mask key dir ok=false
+    _ts_gateway_profile || { _err "只有 Yamabiko 网关需要迁移"; return 1; }
+    _ts_peers_mode && { _info "已是多客户端网关"; return 0; }
+    net=$(_ts_gateway_net); prefix=${net% *}; mask=${net#* }
+    [[ "$mask" == 30 ]] || { _err "无法识别网关网段"; return 1; }
+    key=$(_ts_client_key default)
+    [[ "$key" =~ ^[0-9a-f]{64}$ ]] || { _err "无法读取原有密钥"; return 1; }
+    _ts_net_free "$prefix" mbts0 || { _err "$prefix.0/24 与现有路由冲突，无法原地扩展网段"; return 1; }
+    _info "迁移后网段 $prefix.0/24，原客户端保留为 default（$prefix.2），密钥不变，现有配置可继续使用"
+    _ask_yes "确认迁移? 网关会重启，客户端短暂重连" || return 0
+    dir=$(mktemp -d "$TS_HOME/.migrate.XXXXXX") || return 1
+    trap 'if [[ "$ok" != true ]]; then
+              install -m 600 "$dir/server.toml.bak" "$TS_CONF"; install -m 600 "$dir/yamabiko.toml.bak" "$TS_HOME/yamabiko.toml"
+              rm -f "$TS_PEERS"; _ts_start restart >/dev/null 2>&1 || _err "回退后服务仍未正常，请查看日志"
+          fi; rm -rf -- "$dir"' EXIT
+    cp -p "$TS_CONF" "$dir/server.toml.bak" && cp -p "$TS_HOME/yamabiko.toml" "$dir/yamabiko.toml.bak" || return 1
+    awk -v p="$prefix" -v peers="$TS_PEERS" '
+        /^password = / { next }
+        $0 == "tun-addr = \"" p ".1/30\"" { print "tun-addr = \"" p ".1/24\""; next }
+        { print }
+        END { print "peers = \"" peers "\"" }' "$dir/server.toml.bak" >"$dir/server.toml" &&
+        { printf '%s\n' "# Managed by musicbox: tsubasa peers"; _ts_peer_block default "$key" "$prefix.2"; } >"$dir/peers.toml" &&
+        sed "s#^tun-addr = \"$prefix\\.2/30\"\$#tun-addr = \"$prefix.2/24\"#" "$dir/yamabiko.toml.bak" >"$dir/yamabiko.toml" || return 1
+    grep -Fxq "tun-addr = \"$prefix.1/24\"" "$dir/server.toml" && ! grep -q '^password = ' "$dir/server.toml" &&
+        grep -Fxq "tun-addr = \"$prefix.2/24\"" "$dir/yamabiko.toml" || { _err "生成迁移配置失败"; return 1; }
+    install -m 600 "$dir/peers.toml" "$TS_PEERS" && install -m 600 "$dir/server.toml" "$TS_CONF" &&
+        install -m 600 "$dir/yamabiko.toml" "$TS_HOME/yamabiko.toml" || return 1
+    _ts_start restart || { _err "迁移后网关未通过检查，已回退"; return 1; }
+    ok=true
+    _ts_export >/dev/null 2>&1 || _warn "本地 Yamabiko 文件未能刷新，可执行 mb --tsubasa export"
+    [[ ! -f "$TS_HOME/sub.token" ]] || _ts_public_sync || _warn "Yamabiko 发布文件未能同步，可重新执行 mb --tsubasa publish"
+    _ok "已迁移为多客户端网关。新增客户端：mb --tsubasa client-add <名称>"
+)
+
+#───────────────────────────────────────────────────────────────────────────────
+# 网关客户端管理。每个客户端独立密钥和隧道地址；增删客户端需重启网关（上游启动时读取 peers）。
+#───────────────────────────────────────────────────────────────────────────────
+_ts_need_peers() {
+    _ts_gateway_profile || { _err "仅 Yamabiko 网关支持多客户端"; return 1; }
+    _ts_peers_mode || { _err "当前为旧版单客户端网关，请先迁移：菜单 16 或 mb --tsubasa migrate"; return 1; }
+}
+
+_ts_client_add() (
+    local name="${1:-}" net prefix ip key ep fec paths cdir ok=false
+    _ts_need_peers || return 1
+    if [[ -z "$name" ]]; then
+        read -rp "  客户端名称（小写字母、数字、连字符，≤16 位）: " name || return 1
+    fi
+    _ts_valid_name "$name" && [[ "$name" != default && "$name" != clients ]] || { _err "名称无效"; return 1; }
+    [[ -z "$(_ts_peer_get "$TS_PEERS" "$name" ip)" ]] || { _err "客户端 $name 已存在"; return 1; }
+    net=$(_ts_gateway_net); prefix=${net% *}
+    ip=$(_ts_peer_next_ip "$TS_PEERS" "$prefix") || { _err "已达上游 64 个客户端上限"; return 1; }
+    key=$(openssl rand -hex 32) && [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
+    ep=$(sed -n 's/^exits = \["musicbox=\([^"]*\)"\]$/\1/p' "$TS_HOME/yamabiko.toml")
+    fec=$(sed -n 's/^fec = \(.*\)$/\1/p' "$TS_CONF")
+    paths=$(sed -n 's/^paths = \([1-8]\)$/\1/p' "$TS_HOME/yamabiko.toml")
+    [[ "$ep" == *:* && ( "$fec" == true || "$fec" == false ) ]] || { _err "无法读取网关参数"; return 1; }
+    cdir=$(_ts_client_dir "$name")
+    rm -f "$TS_HOME/.peers.bak"
+    trap 'if [[ "$ok" != true ]]; then
+              [[ ! -f "$TS_HOME/.peers.bak" ]] || mv -f "$TS_HOME/.peers.bak" "$TS_PEERS"
+              rm -rf -- "$cdir"; _ts_start restart >/dev/null 2>&1 || :
+          fi' EXIT
+    install -d -m 700 "$TS_HOME/clients" "$cdir" || return 1
+    (umask 077; _ts_client_toml "$key" "$ep" "$ip/24" "$fec" "${paths:-1}" >"$cdir/yamabiko.toml") || return 1
+    cp -p "$TS_PEERS" "$TS_HOME/.peers.bak" || return 1
+    (umask 077; _ts_peer_block "$name" "$key" "$ip" >>"$TS_PEERS") || return 1
+    _ts_start restart || { _err "网关重启失败，已撤销本次添加"; return 1; }
+    ok=true; rm -f "$TS_HOME/.peers.bak"
+    _ts_export "$name" || _warn "客户端文件生成失败，可执行 mb --tsubasa export $name 重试"
+    _ok "已添加客户端 $name（隧道地址 $ip）。其他客户端已自动重连。"
+    _info "文件在 $cdir：yamabiko-nodes.toml（TUN 模式）、yamabiko-socks.toml（配合 Clash）、yamabiko.txt（原生链接）。含密钥，请私下发送。"
+    _info "需要在线订阅：mb --tsubasa publish $name"
+)
+
+_ts_client_remove() (
+    local name="${1:-}" cdir ok=false
+    _ts_need_peers || return 1
+    if [[ -z "$name" ]]; then
+        _ts_client_list
+        read -rp "  要移除的客户端名称: " name || return 1
+    fi
+    [[ "$name" != default ]] || { _err "default 是网关的主客户端（Clash 本机入口与原订阅使用它），不能移除"; return 1; }
+    _ts_valid_name "$name" && [[ -n "$(_ts_peer_get "$TS_PEERS" "$name" ip)" ]] || { _err "没有名为 $name 的客户端"; return 1; }
+    _ask_yes "移除 $name? 其密钥立即失效，网关会重启" || return 0
+    _ts_unpublish "$name" || return 1
+    cdir=$(_ts_client_dir "$name")
+    cp -p "$TS_PEERS" "$TS_HOME/.peers.bak" || return 1
+    trap 'if [[ "$ok" != true ]]; then mv -f "$TS_HOME/.peers.bak" "$TS_PEERS"; _ts_start restart >/dev/null 2>&1 || :; fi' EXIT
+    _ts_peer_del "$TS_PEERS" "$name" || return 1
+    _ts_start restart || { _err "网关重启失败，已恢复该客户端"; return 1; }
+    ok=true; rm -f "$TS_HOME/.peers.bak"
+    [[ ! -d "$cdir" || -L "$cdir" ]] || rm -rf -- "$cdir"
+    _ok "已移除客户端 $name"
+)
+
+_ts_client_list() {
+    local n ip pub
+    _ts_gateway_profile || { _err "仅 Yamabiko 网关有客户端列表"; return 1; }
+    if ! _ts_peers_mode; then
+        _info "旧版单客户端网关，仅 default 一个客户端。迁移：mb --tsubasa migrate"; return 0
+    fi
+    _line
+    printf '  %-18s %-16s %s\n' "名称" "隧道地址" "在线订阅" >&2
+    _line
+    while IFS= read -r n; do
+        [[ -n "$n" ]] || continue
+        ip=$(_ts_peer_get "$TS_PEERS" "$n" ip)
+        pub="—"; [[ -f "$(_ts_token_file "$n")" ]] && pub="已发布"
+        printf '  %-18s %-16s %s\n' "$n" "${ip:--}" "$pub" >&2
+    done < <(_ts_peer_names "$TS_PEERS")
+    _line
+}
+
+_ts_client_show() {
+    local name="${1:-default}" file
+    _ts_gateway_profile || { _err "仅 Yamabiko 网关"; return 1; }
+    file="$(_ts_client_dir "$name")/yamabiko-nodes.toml"
+    [[ -f "$file" ]] || file="$(_ts_client_dir "$name")/yamabiko.toml"
+    [[ -f "$file" ]] || { _err "没有客户端 $name 的文件"; return 1; }
+    _info "客户端 $name：$file（含密钥，请私下保存，勿公开）"
+    _ask_yes "在当前终端显示密钥和配置?" && cat "$file"
+}
+
+_ts_clients_menu() {
+    local choice name
+    while true; do
+        _header
+        _info "网关客户端：每人独立密钥与隧道地址，单独撤销互不影响"
+        _ts_client_list
+        _item 1 "添加客户端"
+        _item 2 "移除客户端"
+        _item 3 "查看客户端配置"
+        _item 4 "发布该客户端的 Yamabiko HTTPS 订阅"
+        _item 5 "撤销该客户端的订阅链接"
+        _item 0 "返回"
+        read -rp "  请选择: " choice || return 0
+        case "$choice" in
+            1) _ts_client_add ;;
+            2) _ts_client_remove ;;
+            3|4|5)
+                read -rp "  客户端名称 [default]: " name || continue
+                name="${name:-default}"
+                case "$choice" in
+                    3) _ts_client_show "$name" ;;
+                    4) _ts_publish "$name" ;;
+                    5) _ts_unpublish "$name" ;;
+                esac ;;
+            0) return 0 ;;
+            *) _err "无效选择"; continue ;;
+        esac
+        _pause
+    done
+}
 
 _ts_action() {
     local file
@@ -15282,34 +15720,47 @@ _ts_action() {
         check) _ts_check; return $? ;;
         install) _ts_install; return $? ;;
         status) _ts_status; return $? ;;
+        upgrade) _ts_upgrade; return $? ;;
     esac
     _ts_owned || { _err "找不到由 musicbox 管理的完整 Tsubasa 服务"; return 1; }
     case "$1" in
-        export) _ts_export && _info "已导出至 $TS_HOME，含 yamabiko.txt、yamabiko-nodes.toml 和 yamabiko-socks.toml，请私下保存" ;;
+        export)
+            _ts_export "${2:-default}" &&
+                _info "已导出至 $(_ts_client_dir "${2:-default}")，含 yamabiko.txt、yamabiko-nodes.toml 和 yamabiko-socks.toml，请私下保存" ;;
         sub) _ts_sub_enable "${2:-}" ;;
         sub-off) _ts_sub_disable ;;
-        publish) _ts_publish ;;
-        unpublish) _ts_unpublish ;;
+        publish) _ts_publish "${2:-default}" ;;
+        unpublish) _ts_unpublish "${2:-default}" ;;
+        migrate) _ts_migrate ;;
+        clients) _ts_client_list ;;
+        client-add) _ts_client_add "${2:-}" ;;
+        client-del) _ts_client_remove "${2:-}" ;;
         client)
-            file="$TS_HOME/yamabiko.toml"
-            [[ -f "$file" ]] || file="$TS_HOME/client.txt"
-            _info "客户端文件 $file（含密钥，请私下保存，勿公开）"
-            _ask_yes "在当前终端显示密钥和配置?" && cat "$file" ;;
+            if _ts_gateway_profile; then
+                _ts_client_show "${2:-default}"
+            else
+                file="$TS_HOME/client.txt"
+                _info "客户端文件 $file（含密钥，请私下保存，勿公开）"
+                _ask_yes "在当前终端显示密钥和配置?" && cat "$file"
+            fi ;;
         start|restart) _ts_start "$1" && _ok "本机 UDP 监听正常" ;;
         stop) svc stop "$TS_SVC" && _ok "服务已停止，保留开机启动" ;;
         logs) _ts_logs ;;
         remove)
-            _ask_yes "停止并移除 Tsubasa 服务、配置与密钥?" || return 0
+            _ask_yes "停止并移除 Tsubasa 服务、配置与所有客户端密钥?" || return 0
             _ts_unpublish && _ts_sub_disable && _ts_remove_files && _ok "已移除 Tsubasa" ;;
         *) return 1 ;;
     esac
 }
 
 tsubasa_menu() {
-    local choice action
+    local choice action cur
     while true; do
         _header
-        _info "Tsubasa v$TS_VER · 独立服务 · 订阅仅适用于 Yamabiko 网关"
+        cur=""
+        _ts_owned && cur=$(_ts_bin_version "$TS_HOME/$(_ts_bin_name)" 2>/dev/null)
+        _info "Tsubasa $TS_VER · 独立服务 · 订阅仅适用于 Yamabiko 网关${cur:+ · 已安装 $cur}"
+        [[ -z "$cur" || "$cur" == "$TS_VER" ]] || _warn "已安装版本低于脚本内置版本，选 15 原地升级"
         _item 1 "检测架构、资源和网关权限"
         _item 2 "安装 Tsubasa（Yamabiko 网关 / 单 UDP 转发）"
         _item 3 "查看客户端配置"
@@ -15324,6 +15775,9 @@ tsubasa_menu() {
         _item 12 "撤销 Yamabiko 订阅链接"
         _item 13 "从 Clash 移除本机入口"
         _item 14 "仅导出本地 Yamabiko 文件"
+        _item 15 "原地升级到 $TS_VER（含加固通道，失败自动回退）"
+        _item 16 "旧版单客户端网关迁移为多客户端"
+        _item 17 "网关客户端管理（添加 / 移除 / 单独发布）"
         _item 0 "返回"
         read -rp "  请选择: " choice || return 0
         case "$choice" in
@@ -15331,10 +15785,526 @@ tsubasa_menu() {
             4) action=status ;; 5) action=start ;; 6) action=stop ;;
             7) action=restart ;; 8) action=logs ;; 9) action=remove ;;
             10) action=sub ;; 11) action=publish ;; 12) action=unpublish ;; 13) action=sub-off ;;
-            14) action="export" ;;
+            14) action="export" ;; 15) action=upgrade ;; 16) action=migrate ;;
+            17)
+                if ! _ts_owned; then _err "尚未安装 Tsubasa"; _pause
+                elif _ts_need_peers; then _ts_clients_menu
+                else _pause; fi
+                continue ;;
             0) return 0 ;; *) _err "无效选择"; continue ;;
         esac
         _ts_action "$action" || _warn "未完成操作，可查看日志进一步确认"
+        _pause
+    done
+}
+
+#───────────────────────────────────────────────────────────────────────────────
+# Tsubasa 加固通道（tslink）：中转机 ↔ 落地机之间的 tsubasa-tun 站点隧道。
+#
+#   用户 ──(原协议)──> 中转机 Realm ──> mbtl-<别名> ══ tsubasa（FEC / 多路径）══ mbtl0 ──> 落地机上的服务
+#
+# Realm 规则的远程地址写落地机的隧道内网 IP（菜单里填 @别名），因此 TCP、UDP、多用户都能经过隧道，
+# 客户端无需任何改动。不使用 tsubasa-client：实测它一次只服务一个本地发送方，不适合多用户中转。
+# 落地端为 /24 + peers，每台中转机独立密钥与地址，彼此隔离（上游默认不互通）。不开启网关和 streams。
+#───────────────────────────────────────────────────────────────────────────────
+_tsl_unit() {  # 服务名
+    if [[ "$DISTRO" == alpine ]]; then
+        printf '%s/%s\n' "${MUSICBOX_TEST_INIT_DIR:-/etc/init.d}" "$1"
+    else
+        printf '%s/%s.service\n' "$SYSTEMD_DIR" "$1"
+    fi
+}
+
+_tsl_valid_alias() { [[ "$1" =~ ^[a-z0-9]{1,10}$ ]]; }   # 网卡名 mbtl-<别名> 不超过 15 个字符
+_tsl_link_svc() { printf '%s-%s\n' "$TSL_SVC" "$1"; }
+_tsl_link_dir() { printf '%s/links/%s\n' "$TSL_HOME" "$1"; }
+
+_tsl_owned() {  # 服务名 配置
+    local unit
+    unit=$(_tsl_unit "$1")
+    [[ -f "$unit" && ! -L "$unit" && -f "$2" && ! -L "$2" ]] &&
+        grep -Fxq "$TSL_MARK" "$unit" && grep -Fxq "$TSL_MARK" "$2"
+}
+
+_tsl_server_owned() { _tsl_owned "$TSL_SVC" "$TSL_CONF"; }
+
+_tsl_links() {
+    local d n
+    for d in "$TSL_HOME"/links/*/; do
+        [[ -d "$d" && ! -L "${d%/}" ]] || continue
+        n=$(basename "$d")
+        _tsl_valid_alias "$n" && _tsl_owned "$(_tsl_link_svc "$n")" "$d/client.toml" && printf '%s\n' "$n"
+    done
+}
+
+_tsl_server_prefix() { sed -n 's/^tun-addr = "\([0-9.]*\)\.1\/24"$/\1/p' "$TSL_CONF" 2>/dev/null; }
+
+_tsl_resolve() {  # @别名 -> 落地机隧道内网 IP
+    local a="${1#@}" d
+    _tsl_valid_alias "$a" || return 1
+    d=$(_tsl_link_dir "$a")
+    _tsl_owned "$(_tsl_link_svc "$a")" "$d/client.toml" || return 1
+    sed -n 's/^# musicbox-peer = \([0-9.]*\)$/\1/p' "$d/client.toml" | grep .
+}
+
+_tsl_alias_for_ip() {  # IP -> 别名
+    local a
+    while IFS= read -r a; do
+        [[ -n "$a" && "$(_tsl_resolve "@$a")" == "$1" ]] && { printf '%s\n' "$a"; return 0; }
+    done < <(_tsl_links)
+    return 1
+}
+
+_tsl_tun_ready() {
+    local cap
+    [[ -c /dev/net/tun && -r /dev/net/tun && -w /dev/net/tun ]] || {
+        _err "加固通道需要可读写的 /dev/net/tun，请向商家确认 TUN 权限（多数 NAT 容器需在面板中开启）"; return 1; }
+    cap=$(awk '/^CapEff:/{print $2}' /proc/self/status)
+    [[ "$cap" =~ ^[[:xdigit:]]+$ ]] && (( (16#$cap & 4096) != 0 )) || {
+        _err "缺少 CAP_NET_ADMIN，无法创建隧道网卡"; return 1; }
+}
+
+_tsl_pid() { _tsx_pid "$1" "$TSL_BIN"; }
+
+_tsl_healthy() {  # 服务名 网卡 [首端口]
+    local pid
+    pid=$(_tsl_pid "$1") || return 1
+    ip -4 addr show dev "$2" 2>/dev/null | grep -F 'inet ' >/dev/null || return 1
+    [[ -z "${3:-}" ]] || ss -H -lunp "sport = :$3" 2>/dev/null | grep -F "pid=$pid," >/dev/null
+}
+
+_tsl_start() {  # start|restart 服务名 网卡 [首端口]
+    local attempt
+    svc "$1" "$2" || return 1
+    for attempt in {1..12}; do
+        sleep 1
+        _tsl_healthy "$2" "$3" "${4:-}" && return 0
+    done
+    _err "$2 未通过进程、网卡或监听检查"
+    return 1
+}
+
+_tsl_logs() {  # 服务名
+    if [[ "$DISTRO" == alpine ]]; then
+        tail -n 40 "$TSL_HOME/logs/$1.log" 2>/dev/null || _info "暂无 $1 日志"
+    else
+        journalctl --no-pager -n 40 -u "$1"
+    fi
+}
+
+_tsl_service_install() {  # 服务名 描述 配置
+    local svc="$1" unit perm=644 tmp
+    unit=$(_tsl_unit "$svc")
+    [[ "$DISTRO" == alpine ]] && perm=755
+    install -d -m 700 "$TSL_HOME/logs" || return 1
+    tmp=$(mktemp "$TSL_HOME/.unit.XXXXXX") || return 1
+    _tsx_service_text "$svc" "$2" "$TSL_BIN" "$3" "$TSL_MARK" "$TSL_HOME/logs/$svc.log" >"$tmp" &&
+        _atomic_install_file "$tmp" "$unit" "$perm" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+    if [[ "$DISTRO" != alpine ]]; then
+        _systemd_cpu_attach "$svc" && systemctl daemon-reload || return 1
+    fi
+}
+
+_tsl_service_remove() {  # 服务名
+    local svc="$1" unit
+    unit=$(_tsl_unit "$svc")
+    [[ -e "$unit" || -L "$unit" ]] || return 0
+    [[ ! -L "$unit" ]] && grep -Fxq "$TSL_MARK" "$unit" || { _err "$unit 不是 musicbox 创建的，保留"; return 1; }
+    svc stop "$svc" >/dev/null 2>&1 || :
+    if _tsl_pid "$svc" >/dev/null; then _err "$svc 仍在运行，保留配置以便排查"; return 1; fi
+    svc disable "$svc" >/dev/null 2>&1 || :
+    rm -f "$unit" || return 1
+    if [[ "$DISTRO" != alpine ]]; then
+        rm -f "$SYSTEMD_DIR/$svc.service.d/90-musicbox-slice.conf"
+        rmdir "$SYSTEMD_DIR/$svc.service.d" 2>/dev/null || :
+        systemctl daemon-reload || return 1
+    fi
+    rm -f "$TSL_HOME/logs/$svc.log"
+}
+
+# 落地端与中转端共用一份 tsubasa-tun。已有其他版本时保持不动，由升级流程统一替换。
+_tsl_ensure_bin() (
+    local dir
+    [[ -x "$TSL_BIN" ]] && _ts_bin_version "$TSL_BIN" >/dev/null && return 0
+    install -d -m 700 "$TSL_HOME" "$TSL_HOME/bin" "$TSL_HOME/logs" || return 1
+    dir=$(mktemp -d "$TSL_HOME/.stage.XXXXXX") || return 1
+    trap 'rm -rf -- "$dir"' EXIT
+    _ts_download "$dir" tsubasa-tun &&
+        install -m 755 "$dir/tsubasa-tun" "$TSL_BIN.new" && mv -f "$TSL_BIN.new" "$TSL_BIN"
+)
+
+# 落地端网段：10.233.64–127.x 中随机挑一段空闲的 /24，避开网关网段，降低多台落地机在同一中转机上撞段的概率。
+_tsl_pick_subnet() {
+    local i start prefix gw=""
+    [[ -f "$TS_CONF" ]] && gw=$(_ts_gateway_net | cut -d' ' -f1)
+    start=$(( RANDOM % 64 ))
+    for (( i = 0; i < 64; i++ )); do
+        prefix="10.233.$(( 64 + (start + i) % 64 ))"
+        [[ "$prefix" == "$gw" ]] && continue
+        _ts_net_free "$prefix" && { printf '%s\n' "$prefix"; return 0; }
+    done
+    return 1
+}
+
+# 接入码：mbtl1:<base64>，内容为 key=value 行。含密钥，只在终端显示。
+_tsl_code() {  # 中转名
+    local name="$1" key ip ep prefix fec
+    key=$(_ts_peer_get "$TSL_PEERS" "$name" password)
+    ip=$(_ts_peer_get "$TSL_PEERS" "$name" ip)
+    ep=$(sed -n 's/^# musicbox-endpoint = \(.*\)$/\1/p' "$TSL_CONF")
+    prefix=$(_tsl_server_prefix)
+    fec=$(sed -n 's/^fec = \(true\|false\)$/\1/p' "$TSL_CONF")
+    [[ "$key" =~ ^[0-9a-f]{64}$ && -n "$ip" && "$ep" == *:* && -n "$prefix" && -n "$fec" ]] || return 1
+    printf 'mbtl1:%s\n' "$(printf 'v=1\nserver=%s\naddr=%s/24\npeer=%s.1\nkey=%s\nfec=%s\n' \
+        "$ep" "$ip" "$prefix" "$key" "$fec" | base64 | tr -d '\n')"
+}
+
+_tsl_print_code() {  # 中转名
+    local code
+    code=$(_tsl_code "$1") || { _err "无法生成 $1 的接入码"; return 1; }
+    _info "在中转机 $1 上执行 mb --tslink join，按提示粘贴下面的接入码（含密钥，请私下传递）："
+    printf '\n  %s\n\n' "$code" >&2
+}
+
+_tsl_server_install() (
+    local unit host public endpoint prefix fec=true relay key dir listen ok=false
+    _tsl_server_owned && { _err "本机已是落地端。新增中转机请用「新增中转机并生成接入码」"; return 1; }
+    unit=$(_tsl_unit "$TSL_SVC")
+    [[ ! -e "$unit" && ! -e "$TSL_CONF" ]] || { _err "存在同名服务或配置，拒绝覆盖"; return 1; }
+    ip link show dev mbtl0 >/dev/null 2>&1 && { _err "网卡 mbtl0 已存在"; return 1; }
+    _ts_arch >/dev/null && _ts_os || {
+        _err "支持 Debian / Ubuntu + systemd 或 Alpine + OpenRC，限 x86_64 / aarch64"; return 1; }
+    _tsl_tun_ready || return 1
+    _ts_resources || _ask_yes "已知低内存风险，仍要继续?" || return 1
+    _info "落地端：中转机经隧道访问本机服务（TCP / UDP 都可以），不改变本机路由，也不做 NAT。"
+    _info "本机代理服务需监听通配地址（脚本默认 :: 或 0.0.0.0），中转机的 Realm 才能经隧道连到。"
+    read -rp "  落地端 UDP 监听端口或范围（如 15400-15403）[15400]: " listen || return 1
+    _ts_parse_ports "${listen:-15400}" || { _err "请填 1–65535 的端口，或不超过 64 个端口的范围"; return 1; }
+    read -rp "  中转机访问本机用的公网 IP 或域名: " host || return 1
+    if (( TS_P2 > TS_P1 )); then
+        _info "端口范围要求公网端口与内部端口一致，公网端口取 $TS_P1"; public=$TS_P1
+    else
+        read -rp "  公网 UDP 端口 [$TS_P1]: " public || return 1
+        public="${public:-$TS_P1}"
+    fi
+    read -rp "  第一台中转机的名称（小写字母、数字、连字符）[relay1]: " relay || return 1
+    relay="${relay:-relay1}"
+    _ts_valid_name "$relay" || { _err "名称无效"; return 1; }
+    _ask_yes "关闭 FEC 以减少冗余流量?（默认启用，中转线路丢包时建议保留）" && fec=false
+    _ask_yes "确认安装落地端?" || return 0
+    _ts_deps relay || { _err "依赖安装失败"; return 1; }
+    endpoint=$(_ts_endpoint "$host" "$public") || { _err "公网地址或端口无效"; return 1; }
+    _ts_port_free "$TS_P1" "$TS_P2" || return 1
+    prefix=$(_tsl_pick_subnet) || { _err "找不到空闲的 10.233.64–127 网段"; return 1; }
+    _tsl_ensure_bin || { _err "下载、校验或试运行 tsubasa-tun 失败"; return 1; }
+    key=$(openssl rand -hex 32) && [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
+    dir=$(mktemp -d "$TSL_HOME/.stage.XXXXXX") || return 1
+    trap 'if [[ "$ok" != true ]]; then _tsl_service_remove "$TSL_SVC" >/dev/null 2>&1; rm -f "$TSL_CONF" "$TSL_PEERS"; fi; rm -rf -- "$dir"' EXIT
+    {
+        printf '%s\n# musicbox-endpoint = %s\n' "$TSL_MARK" "$endpoint"
+        printf 'mode = "server"\nlisten = ":%s"\ntun = "mbtl0"\ntun-addr = "%s.1/24"\npeers = "%s"\nfec = %s\nobfs = true\n' \
+            "$(_ts_listen_value "$TS_P1" "$TS_P2")" "$prefix" "$TSL_PEERS" "$fec"
+    } >"$dir/server.toml" &&
+        { printf '%s\n' "# Managed by musicbox: tslink peers"; _ts_peer_block "$relay" "$key" "$prefix.2"; } >"$dir/peers.toml" || return 1
+    install -m 600 "$dir/peers.toml" "$TSL_PEERS" && install -m 600 "$dir/server.toml" "$TSL_CONF" &&
+        _tsl_service_install "$TSL_SVC" "Musicbox Tsubasa Link (landing)" "$TSL_CONF" || return 1
+    if ! _tsl_start start "$TSL_SVC" mbtl0 "$TS_P1" || ! svc enable "$TSL_SVC"; then
+        _tsl_logs "$TSL_SVC"; _err "落地端启动失败，已回退"; return 1
+    fi
+    ok=true
+    _ts_allow_ports "$TS_P1" "$TS_P2"
+    _ok "落地端已运行：UDP $(_ts_listen_value "$TS_P1" "$TS_P2")，隧道网段 $prefix.0/24（本机 $prefix.1）"
+    _tsl_print_code "$relay"
+)
+
+_tsl_relay_add() (
+    local name="${1:-}" prefix ip key ok=false
+    _tsl_server_owned || { _err "本机还不是落地端，请先安装"; return 1; }
+    if [[ -z "$name" ]]; then
+        read -rp "  中转机名称（小写字母、数字、连字符）: " name || return 1
+    fi
+    _ts_valid_name "$name" || { _err "名称无效"; return 1; }
+    [[ -z "$(_ts_peer_get "$TSL_PEERS" "$name" ip)" ]] || { _err "中转机 $name 已存在，重新显示接入码请用菜单 3"; return 1; }
+    prefix=$(_tsl_server_prefix)
+    ip=$(_ts_peer_next_ip "$TSL_PEERS" "$prefix") || { _err "已达上游 64 个客户端上限"; return 1; }
+    key=$(openssl rand -hex 32) && [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
+    cp -p "$TSL_PEERS" "$TSL_HOME/.peers.bak" || return 1
+    trap 'if [[ "$ok" != true ]]; then mv -f "$TSL_HOME/.peers.bak" "$TSL_PEERS"; _tsl_start restart "$TSL_SVC" mbtl0 >/dev/null 2>&1 || :; fi' EXIT
+    (umask 077; _ts_peer_block "$name" "$key" "$ip" >>"$TSL_PEERS") || return 1
+    _tsl_start restart "$TSL_SVC" mbtl0 "$(_ts_port "$TSL_CONF")" || { _err "落地端重启失败，已撤销"; return 1; }
+    ok=true; rm -f "$TSL_HOME/.peers.bak"
+    _ok "已添加中转机 $name（隧道地址 $ip）。已接入的中转机会自动重连。"
+    _tsl_print_code "$name"
+)
+
+_tsl_relay_list() {
+    local n
+    _tsl_server_owned || { _info "本机不是落地端"; return 1; }
+    _line
+    printf '  %-18s %s\n' "中转机" "隧道地址" >&2
+    _line
+    while IFS= read -r n; do
+        [[ -n "$n" ]] && printf '  %-18s %s\n' "$n" "$(_ts_peer_get "$TSL_PEERS" "$n" ip)" >&2
+    done < <(_ts_peer_names "$TSL_PEERS")
+    _line
+}
+
+_tsl_relay_show_code() {
+    local name="${1:-}"
+    _tsl_relay_list || return 1
+    [[ -n "$name" ]] || read -rp "  中转机名称: " name || return 1
+    [[ -n "$(_ts_peer_get "$TSL_PEERS" "$name" ip)" ]] || { _err "没有名为 $name 的中转机"; return 1; }
+    _ask_yes "在当前终端显示 $name 的接入码（含密钥）?" && _tsl_print_code "$name"
+}
+
+# shellcheck disable=SC2120  # 菜单调用时交互输入名称
+_tsl_relay_remove() (
+    local name="${1:-}" ok=false
+    _tsl_relay_list || return 1
+    [[ -n "$name" ]] || read -rp "  要移除的中转机名称: " name || return 1
+    _ts_valid_name "$name" && [[ -n "$(_ts_peer_get "$TSL_PEERS" "$name" ip)" ]] || { _err "没有名为 $name 的中转机"; return 1; }
+    if (( $(_ts_peer_names "$TSL_PEERS" | grep -c .) <= 1 )); then
+        _warn "这是最后一台中转机，上游不允许空的 peers 列表。"
+        _ask_yes "改为卸载整个落地端?" && _tsl_server_remove
+        return $?
+    fi
+    _ask_yes "移除 $name? 其密钥立即失效，落地端会重启，其他中转机自动重连" || return 0
+    cp -p "$TSL_PEERS" "$TSL_HOME/.peers.bak" || return 1
+    trap 'if [[ "$ok" != true ]]; then mv -f "$TSL_HOME/.peers.bak" "$TSL_PEERS"; _tsl_start restart "$TSL_SVC" mbtl0 >/dev/null 2>&1 || :; fi' EXIT
+    _ts_peer_del "$TSL_PEERS" "$name" || return 1
+    _tsl_start restart "$TSL_SVC" mbtl0 "$(_ts_port "$TSL_CONF")" || { _err "落地端重启失败，已恢复"; return 1; }
+    ok=true; rm -f "$TSL_HOME/.peers.bak"
+    _ok "已移除中转机 $name"
+)
+
+_tsl_server_remove() {
+    _tsl_server_owned || { _info "本机不是落地端"; return 0; }
+    _tsl_service_remove "$TSL_SVC" || return 1
+    rm -f "$TSL_CONF" "$TSL_PEERS" "$TSL_HOME/.peers.bak" || return 1
+    _ok "已卸载落地端（防火墙放行的端口请按需手动关闭）"
+}
+
+# 中转端：探测落地机隧道地址。收到 RST 或连上都说明隧道通；超时可能是隧道未通，也可能是落地机防火墙丢弃了探测端口。
+_tsl_probe() {  # 内网IP
+    local i rc
+    for i in 1 2 3 4; do
+        timeout 3 bash -c ": </dev/tcp/$1/9" >/dev/null 2>&1; rc=$?
+        [[ "$rc" != 124 && "$rc" != 143 ]] && return 0
+    done
+    return 1
+}
+
+_tsl_join() (
+    local code="${1:-}" alias="${2:-}" raw k v ver="" server="" addr="" peer="" key="" fec="" prefix ip paths d svc dir ok=false
+    if [[ -z "$alias" ]]; then
+        read -rp "  给这台落地机起个别名（小写字母或数字，≤10 位，如 jp）: " alias || return 1
+    fi
+    _tsl_valid_alias "$alias" || { _err "别名只能是 1–10 位小写字母或数字"; return 1; }
+    d=$(_tsl_link_dir "$alias"); svc=$(_tsl_link_svc "$alias")
+    [[ ! -e "$d" && ! -e "$(_tsl_unit "$svc")" ]] || { _err "别名 $alias 已在使用"; return 1; }
+    ip link show dev "mbtl-$alias" >/dev/null 2>&1 && { _err "网卡 mbtl-$alias 已存在"; return 1; }
+    if [[ -z "$code" ]]; then
+        read -rsp "  粘贴落地机给出的接入码（不回显）: " code || return 1; echo >&2
+    fi
+    [[ "$code" =~ ^mbtl1:[A-Za-z0-9+/=]+$ ]] || { _err "接入码格式不对"; return 1; }
+    raw=$(printf '%s' "${code#mbtl1:}" | base64 -d 2>/dev/null) || { _err "接入码无法解码"; return 1; }
+    while IFS='=' read -r k v; do
+        case "$k" in
+            v) ver="$v" ;; server) server="$v" ;; addr) addr="$v" ;;
+            peer) peer="$v" ;; key) key="$v" ;; fec) fec="$v" ;;
+        esac
+    done <<<"$raw"
+    [[ "$ver" == 1 && "$key" =~ ^[0-9a-f]{64}$ && ( "$fec" == true || "$fec" == false ) &&
+       "$addr" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.([0-9]{1,3})/24$ ]] || { _err "接入码内容无效"; return 1; }
+    prefix="${BASH_REMATCH[1]}"; ip="$prefix.${BASH_REMATCH[2]}"
+    _is_valid_ipv4 "$ip" && [[ "$peer" == "$prefix.1" && "$ip" != "$peer" ]] || { _err "接入码中的隧道地址无效"; return 1; }
+    _realm_parse_remote "$server" && server=$(_ts_endpoint "$REALM_PARSE_HOST" "$REALM_PARSE_PORT") || {
+        _err "接入码中的落地机地址无效"; return 1; }
+    if _tsl_server_owned && [[ "$(_tsl_server_prefix)" == "$prefix" ]]; then
+        _err "不能接入本机自己的落地端"; return 1
+    fi
+    _ts_net_free "$prefix" || {
+        _err "$prefix.0/24 与本机已有路由冲突（可能已接入同网段的另一台落地机）。请在那台落地机卸载重装以换网段。"; return 1; }
+    _ts_arch >/dev/null && _ts_os || { _err "支持 Debian / Ubuntu + systemd 或 Alpine + OpenRC，限 x86_64 / aarch64"; return 1; }
+    _tsl_tun_ready || return 1
+    read -rp "  多路径数 paths（1–8，丢包严重的线路建议 2–4）[2]: " paths || return 1
+    paths="${paths:-2}"
+    [[ "$paths" =~ ^[1-8]$ ]] || { _err "paths 请填 1–8"; return 1; }
+    _ts_deps relay || { _err "依赖安装失败"; return 1; }
+    _tsl_ensure_bin || { _err "下载、校验或试运行 tsubasa-tun 失败"; return 1; }
+    install -d -m 700 "$TSL_HOME/links" || return 1
+    dir=$(mktemp -d "$TSL_HOME/.stage.XXXXXX") || return 1
+    trap 'if [[ "$ok" != true ]]; then _tsl_service_remove "$svc" >/dev/null 2>&1; rm -rf -- "$d"; fi; rm -rf -- "$dir"' EXIT
+    {
+        printf '%s\n# musicbox-peer = %s\n' "$TSL_MARK" "$peer"
+        printf 'mode = "client"\nserver = "%s"\ntun = "mbtl-%s"\ntun-addr = "%s/24"\npassword = "%s"\nfec = %s\nobfs = true\npaths = %s\n' \
+            "$server" "$alias" "$ip" "$key" "$fec" "$paths"
+    } >"$dir/client.toml" || return 1
+    install -d -m 700 "$d" && install -m 600 "$dir/client.toml" "$d/client.toml" &&
+        _tsl_service_install "$svc" "Musicbox Tsubasa Link to $alias" "$d/client.toml" || return 1
+    if ! _tsl_start start "$svc" "mbtl-$alias" || ! svc enable "$svc"; then
+        _tsl_logs "$svc"; _err "通道启动失败，已回退"; return 1
+    fi
+    ok=true
+    _ok "已接入落地机 $alias：本机 $ip ⇄ 落地机 $peer（经 $server）"
+    if _tsl_probe "$peer"; then
+        _ok "隧道已连通"
+    else
+        _warn "暂未收到 $peer 的响应。请检查落地机 UDP 端口是否放行；若落地机防火墙丢弃未开放端口，此提示可忽略。"
+    fi
+    _info "在 Realm 添加规则时，远程主机填 @$alias，即经此通道转发到落地机（TCP / UDP 均可）。"
+)
+
+_tsl_unlink() (
+    local alias="${1:-}" peer refs
+    if [[ -z "$alias" ]]; then
+        _tsl_status_links
+        read -rp "  要移除的通道别名: " alias || return 1
+    fi
+    peer=$(_tsl_resolve "@$alias") || { _err "没有名为 $alias 的通道"; return 1; }
+    refs=$(_realm_rules_tsv 2>/dev/null | awk -F'\t' -v p="$peer:" 'index($3, p) == 1 {print "    #" $1 " " $2 " → " $3}')
+    if [[ -n "$refs" ]]; then
+        _warn "以下 Realm 规则经此通道转发，移除后将无法连通："
+        printf '%s\n' "$refs" >&2
+    fi
+    _ask_yes "移除通道 $alias?" || return 0
+    _tsl_service_remove "$(_tsl_link_svc "$alias")" || return 1
+    rm -rf -- "$(_tsl_link_dir "$alias")" || return 1
+    _ok "已移除通道 $alias"
+)
+
+_tsl_status_links() {
+    local a d peer state
+    _line
+    printf '  %-12s %-28s %-16s %s\n' "通道" "落地机" "落地内网" "状态" >&2
+    _line
+    while IFS= read -r a; do
+        [[ -n "$a" ]] || continue
+        d=$(_tsl_link_dir "$a"); peer=$(_tsl_resolve "@$a")
+        state="停止"; _tsl_healthy "$(_tsl_link_svc "$a")" "mbtl-$a" && state="运行"
+        printf '  %-12s %-28s %-16s %s\n' "@$a" "$(sed -n 's/^server = "\(.*\)"$/\1/p' "$d/client.toml")" "$peer" "$state" >&2
+    done < <(_tsl_links)
+    _line
+}
+
+_tsl_status() {
+    local cur n
+    cur=$(_ts_bin_version "$TSL_BIN" 2>/dev/null) || cur=""
+    [[ -n "$cur" ]] || { _info "未安装加固通道"; return 0; }
+    _info "tsubasa-tun $cur（脚本内置 $TS_VER）"
+    [[ "$cur" == "$TS_VER" ]] || _warn "可执行 mb --tsubasa upgrade 原地升级"
+    if _tsl_server_owned; then
+        n=$(_ts_peer_names "$TSL_PEERS" | grep -c .)
+        _info "落地端：UDP $(_ts_listen_range "$TSL_CONF" | tr ' ' '-')，网段 $(_tsl_server_prefix).0/24，$n 台中转机"
+        if _tsl_healthy "$TSL_SVC" mbtl0 "$(_ts_port "$TSL_CONF")"; then _ok "落地端运行正常"; else _warn "落地端未运行或检查未通过"; fi
+    fi
+    if [[ -n "$(_tsl_links)" ]]; then
+        _info "中转端通道："
+        _tsl_status_links
+    fi
+}
+
+_tsl_all_services() {  # 输出 "服务名 网卡 首端口"
+    local a
+    _tsl_server_owned && printf '%s mbtl0 %s\n' "$TSL_SVC" "$(_ts_port "$TSL_CONF")"
+    while IFS= read -r a; do
+        [[ -n "$a" ]] && printf '%s mbtl-%s -\n' "$(_tsl_link_svc "$a")" "$a"
+    done < <(_tsl_links)
+}
+
+_tsl_upgrade() (
+    local cur dir s dev port item broken=false
+    local -a live=()
+    [[ -x "$TSL_BIN" ]] || return 0
+    cur=$(_ts_bin_version "$TSL_BIN") || cur="未知"
+    if [[ "$cur" == "$TS_VER" ]]; then _info "加固通道已是 $TS_VER"; return 0; fi
+    dir=$(mktemp -d "$TSL_HOME/.stage.XXXXXX") || return 1
+    trap 'rm -rf -- "$dir"' EXIT
+    _ts_download "$dir" tsubasa-tun || { _err "下载或校验失败，加固通道未改动"; return 1; }
+    while read -r s dev port; do
+        _tsl_pid "$s" >/dev/null && live+=("$s $dev $port")
+    done < <(_tsl_all_services)
+    cp -p "$TSL_BIN" "$TSL_BIN.prev" && install -m 755 "$dir/tsubasa-tun" "$TSL_BIN.new" &&
+        mv -f "$TSL_BIN.new" "$TSL_BIN" || { _err "替换程序失败"; return 1; }
+    for item in "${live[@]}"; do
+        read -r s dev port <<<"$item"; [[ "$port" == - ]] && port=""
+        _tsl_start restart "$s" "$dev" "$port" || { broken=true; break; }
+    done
+    if [[ "$broken" == true ]]; then
+        _err "新版本未通过检查，加固通道换回 $cur"
+        mv -f "$TSL_BIN.prev" "$TSL_BIN" || return 1
+        for item in "${live[@]}"; do
+            read -r s dev port <<<"$item"; [[ "$port" == - ]] && port=""
+            _tsl_start restart "$s" "$dev" "$port" >/dev/null 2>&1 || _err "$s 回退后仍未正常，请查看日志"
+        done
+        return 1
+    fi
+    rm -f "$TSL_BIN.prev"
+    _ok "加固通道 $cur → $TS_VER（${#live[@]} 个服务已重启）"
+    _info "落地端与中转端须同为 300.xx 或都 ≥ $TS_STREAMS_MIN；请把其他机器上的 musicbox 也升级。"
+)
+
+_tsl_uninstall_all() {
+    local a
+    while IFS= read -r a; do
+        [[ -n "$a" ]] || continue
+        _tsl_service_remove "$(_tsl_link_svc "$a")" && rm -rf -- "$(_tsl_link_dir "$a")" || return 1
+    done < <(_tsl_links)
+    _tsl_server_remove >/dev/null || return 1
+    [[ -n "$(_tsl_links)" ]] && return 1
+    rm -rf -- "${TSL_HOME:?}/bin" "${TSL_HOME:?}/logs" "${TSL_HOME:?}/links" 2>/dev/null
+    rmdir "$TSL_HOME" 2>/dev/null || :
+    _ok "已卸载全部加固通道"
+}
+
+_tsl_realm_hint() {
+    local list
+    list=$(_tsl_links | sed 's/^/@/' | paste -sd ' ' -)
+    [[ -n "$list" ]] && _info "经 Tsubasa 加固通道转发：远程主机填 @别名（可用：$list）"
+    return 0
+}
+
+tslink_menu() {
+    local ch
+    while true; do
+        _header
+        echo -e "  ${W}Tsubasa 加固通道（中转机 ⇄ 落地机）${NC}" >&2
+        echo -e "  ${D}在中转与落地之间跑 FEC + 多路径隧道，Realm 规则的远程主机填 @别名 即经隧道转发。${NC}" >&2
+        echo -e "  ${D}多用户、TCP 和 UDP 都适用，客户端无需改动。两端都需要 TUN 和 CAP_NET_ADMIN。${NC}" >&2
+        _tsl_server_owned && echo -e "  ${D}本机是落地端：网段 $(_tsl_server_prefix).0/24${NC}" >&2
+        [[ -z "$(_tsl_links)" ]] || echo -e "  ${D}本机通道：$(_tsl_links | sed 's/^/@/' | paste -sd ' ' -)${NC}" >&2
+        _line
+        echo -e "  ${D}落地端（本机提供服务）${NC}" >&2
+        _item 1 "安装落地端"
+        _item 2 "新增中转机并生成接入码"
+        _item 3 "重新显示接入码"
+        _item 4 "移除中转机"
+        echo -e "  ${D}中转端（本机运行 Realm）${NC}" >&2
+        _item 5 "用接入码接入落地机"
+        _item 6 "移除通道"
+        echo -e "  ${D}───────────────────────────────────────────${NC}" >&2
+        _item 7 "状态"
+        _item 8 "日志"
+        _item 9 "卸载全部加固通道"
+        _item 0 "返回"
+        _line
+        read -rp "  请选择: " ch || return 0
+        case "$ch" in
+            1) _tsl_server_install ;;
+            2) _tsl_relay_add ;;
+            3) _tsl_relay_show_code ;;
+            4) _tsl_relay_remove ;;
+            5) _tsl_join ;;
+            6) _tsl_unlink ;;
+            7) _tsl_status ;;
+            8)
+                local s _d _p
+                while read -r s _d _p; do echo -e "  ${W}$s${NC}" >&2; _tsl_logs "$s"; done < <(_tsl_all_services) ;;
+            9) _ask_yes "卸载本机全部加固通道（落地端与所有通道）?" && _tsl_uninstall_all ;;
+            0) return 0 ;;
+            *) _err "无效选择"; sleep 1; continue ;;
+        esac
         _pause
     done
 }
@@ -15345,6 +16315,7 @@ do_uninstall() {
     echo -e "  ${W}完全卸载${NC}" >&2
     _line
     [[ ! -f "$TS_CONF" ]] || _warn "完全卸载也会删除独立 Tsubasa 服务及其密钥，请提前保存客户端文件。"
+    [[ ! -d "$TSL_HOME" ]] || _warn "完全卸载也会删除 Tsubasa 加固通道（落地端与所有中转通道）。"
     _ask_yes "确认卸载所有协议与配置?" || return
     if [[ -f "$CFG/xr-nginx.managed" ]]; then
         _xr_ng_manage - cleanup || { _err "Nginx 清理失败，已停止卸载"; return 1; }
@@ -15353,6 +16324,9 @@ do_uninstall() {
         _err "请先检查 Nginx 站点，未删除服务单元"; return 1; }
     if [[ -f "$TS_CONF" ]]; then
         _ts_owned && _ts_remove_files || { _err "未能安全移除 Tsubasa，取消完全卸载"; return 1; }
+    fi
+    if [[ -d "$TSL_HOME" ]]; then
+        _tsl_uninstall_all || { _err "未能安全移除 Tsubasa 加固通道，取消完全卸载"; return 1; }
     fi
 
     if _udp_limit_saved >/dev/null; then
@@ -17649,9 +18623,24 @@ case "${1:-}" in
         check_root
         case "${2:-menu}" in
             menu) tsubasa_menu ;;
-            check|status|export|sub-off|publish|unpublish) _ts_action "$2" ;;
+            check|status|sub-off|upgrade|migrate|clients) _ts_action "$2" ;;
+            export|publish|unpublish|client|client-add|client-del) _ts_action "$2" "${3:-}" ;;
             sub) _ts_action sub "${3:-}" ;;
-            *) _err "用法: $0 --tsubasa [check|status|export|sub [本机端口]|sub-off|publish|unpublish]"; exit 1 ;;
+            *) _err "用法: $0 --tsubasa [check|status|upgrade|migrate|clients|client-add 名称|client-del 名称|client [名称]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
+        esac
+        exit $? ;;
+    --tslink)
+        check_root
+        case "${2:-menu}" in
+            menu) tslink_menu ;;
+            status) _tsl_status ;;
+            server) _tsl_server_install ;;
+            add) _tsl_relay_add "${3:-}" ;;
+            code) _tsl_relay_show_code "${3:-}" ;;
+            join) _tsl_join "" "${3:-}" ;;
+            unlink) _tsl_unlink "${3:-}" ;;
+            upgrade) _ts_upgrade ;;
+            *) _err "用法: $0 --tslink [status|server|add 中转名|code 中转名|join [别名]|unlink 别名|upgrade]"; exit 1 ;;
         esac
         exit $? ;;
     --realm-restart)
@@ -17699,8 +18688,18 @@ case "${1:-}" in
   --tsubasa export          仅生成本地 Yamabiko 文件，不改变 Clash 和发布设置
   --tsubasa sub [本机端口]  导出 Yamabiko 文件，合并本机 SOCKS5 到 Clash（默认 17891）
   --tsubasa sub-off         从 Clash 移除本机 SOCKS5
-  --tsubasa publish         开启或查看专用 Yamabiko HTTPS 订阅
-  --tsubasa unpublish       撤销专用 Yamabiko 链接
+  --tsubasa publish [名称]  开启或查看某客户端的专用 Yamabiko HTTPS 订阅（默认 default）
+  --tsubasa unpublish [名称] 撤销该客户端的专用 Yamabiko 链接
+  --tsubasa upgrade         原地升级 Tsubasa 与加固通道到内置版本，失败自动回退
+  --tsubasa migrate         旧版单客户端网关迁移为多客户端（原客户端配置不变）
+  --tsubasa clients         列出网关客户端
+  --tsubasa client-add 名称 / client-del 名称
+                    添加或移除网关客户端（独立密钥与隧道地址，网关会短暂重启）
+  --tslink [status]         Tsubasa 加固通道菜单或状态（中转机 ⇄ 落地机）
+  --tslink server           本机安装为落地端
+  --tslink add 中转名       落地端新增中转机并显示接入码
+  --tslink join [别名]      中转端粘贴接入码接入落地机，之后 Realm 远程主机填 @别名
+  --tslink unlink 别名      中转端移除通道
   --realm-restart   重启 Realm 服务（供定时任务调用）
   --backup [路径]   导出配置备份（含协议、用户、证书及 Realm 配置），重装前使用
   --restore <文件> [--only p1,p2]

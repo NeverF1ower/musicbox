@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.2`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.3`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -10,6 +10,7 @@ musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。�
 | 更新已安装的脚本 | 主菜单 `11`，更新完成后重新运行 `mb` |
 | 配置 Realm 端口转发 | 主菜单 `15` |
 | 部署 Tsubasa 隧道 | 主菜单 `18` 或 `mb --tsubasa` |
+| 加固中转机到落地机的线路 | 主菜单 `15 → 15` 或 `mb --tslink` |
 
 > 脚本需要 root 权限。不同操作可能修改系统服务、路由、防火墙、证书和内核参数。请只在有权管理的机器上使用，并保留可用的 SSH 或控制台恢复通道。
 
@@ -63,9 +64,9 @@ Debian、Ubuntu、CentOS 使用 systemd 管理服务，Alpine 使用 OpenRC。�
 | 其他 Sing-box 入站 | AnyTLS、Shadowsocks 2022、传统 Shadowsocks、SOCKS5、NaïveProxy |
 | ShadowTLS | Shadowsocks 2022 + ShadowTLS v3 |
 | Surge/Snell | Snell v4、v5、v6（跟随官方 6.0.0，支持 default / unshaped / unsafe-raw 模式），以及 Snell v4/v5 + ShadowTLS v3 |
-| 独立隧道 | [Tsubasa](#tsubasa-隧道) 网关或本机单端口 UDP 转发 |
+| 独立隧道 | [Tsubasa](#tsubasa-隧道) 多客户端网关、本机单端口 UDP 转发、[中转加固通道](#tsubasa-加固通道中转--落地) |
 
-传统 Shadowsocks 与 Snell 使用单用户配置。Tsubasa 模块每台 VPS 管理一个实例，网关模式供单个客户端使用。
+传统 Shadowsocks 与 Snell 使用单用户配置。Tsubasa 网关每台 VPS 一个实例，最多 64 个客户端；加固通道独立于网关运行。
 
 ## Xray 独立服务
 
@@ -231,14 +232,14 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 - 配置多公网 IP 的入站与出站绑定。
 - 使用 WARP 作为指定流量或默认出口。
 - 设置端口访问限制并审计脚本写入的防火墙规则。
-- 使用 Realm 建立中转机到落地机的 TCP/UDP 端口转发。
+- 使用 Realm 建立中转机到落地机的 TCP/UDP 端口转发，可选经 [Tsubasa 加固通道](#tsubasa-加固通道中转--落地) 承载。
 - 内网访问保护（`v0.3.2` 起默认开启，「分流管理 → 11」可关闭）：拒绝经节点访问私有、本机、链路本地地址（含云元数据 `169.254.169.254`）以及 `localhost`、`*.local`、`*.lan`、`*.internal` 等本机域名，防止共享节点的用户借道访问 VPS 内部服务；Xray 直连出口自带同等默认策略。需要经节点访问家里或公司内网（EasyTier / Tailscale 网段等）时再关闭。
 - Xray 入站启用 `rejectUnknownSni`：SNI 与证书不符（含不带 SNI）的探测在 TLS 握手阶段即被拒绝。VLESS Encryption 不能与 `fallbacks` 同时使用，因此 TCP-ENC 无法配置回落伪装站。
 - 分流规则选择“仅 IPv4 / 仅 IPv6”时，域名与 geosite 规则只决定出站的解析策略，不再附加 `ip_version` 匹配条件（sing-box 对域名目标不匹配 `ip_version`，v0.1.x 中这类规则实际从未命中）。
 
 ### Tsubasa 隧道
 
-脚本从 [Tsubasa v1.0.0-rc.2.5](https://github.com/AFK-in-RL/tsubasa/releases/tag/v1.0.0-rc.2.5) 下载 Linux 静态程序，核对 SHA-256、版本和架构后安装，无需在 VPS 上编译 Go。上游采用 PolyForm Noncommercial 许可证。建议 [Yamabiko 客户端](https://github.com/AFK-in-RL/yamabiko/releases/tag/v1.0.0-rc.2.5) 与服务端使用同一版本。
+脚本从 [Tsubasa 300.07](https://github.com/AFK-in-RL/tsubasa/releases/tag/v300.07) 下载 Linux 静态程序，核对 SHA-256、版本和架构后安装，无需在 VPS 上编译 Go。上游采用 PolyForm Noncommercial 许可证，用于付费服务需另行取得作者的商业授权。建议 [Yamabiko 客户端](https://github.com/AFK-in-RL/yamabiko/releases/tag/v300.07) 与服务端使用同一版本，至少为 rc.3，否则 TCP 不走 streams。
 
 | 系统 | 服务管理 | 支持的架构 |
 | --- | --- | --- |
@@ -251,13 +252,13 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 
 | 模式 | 服务端与客户端 | 适用条件 |
 | --- | --- | --- |
-| Yamabiko 网关 | `tsubasa-tun` 配合 Yamabiko | 转发客户端的 IPv4 流量。需要 `/dev/net/tun`、`CAP_NET_ADMIN`、IPv4 默认路由、可用的 IPv4 出口和 NAT 权限。 |
-| 本机单端口 UDP 转发 | `tsubasa-server` 配合 `tsubasa-client` | 无需 TUN。仅转发至本机 `127.0.0.1` 上的一个 UDP 端口。目标服务须监听回环或通配地址。该模式无法接入 Yamabiko。 |
+| Yamabiko 网关 | `tsubasa-tun` 配合 Yamabiko | 转发客户端的 IPv4 流量，最多 64 个客户端，每人独立密钥。需要 `/dev/net/tun`、`CAP_NET_ADMIN`、IPv4 默认路由、可用的 IPv4 出口和 NAT 权限。 |
+| 本机单端口 UDP 转发 | `tsubasa-server` 配合 `tsubasa-client` | 无需 TUN。仅转发至本机 `127.0.0.1` 上的一个 UDP 端口。目标服务须监听回环或通配地址。该模式无法接入 Yamabiko，`tsubasa-client` 一次只服务一个本地程序，不能用作多用户中转。 |
 
 #### 安装与检查
 
 1. 以 root 身份执行 `mb --tsubasa check` 查看系统、内存和网关权限。没有 TUN 的机器可评估单端口转发模式。
-2. 进入主菜单 `18`，选择 `2` 安装。按提示选择模式，填写 VPS 内部监听端口、公网地址和公网 UDP 端口。FEC 默认开启，可在安装时关闭以减少冗余流量。
+2. 进入主菜单 `18`，选择 `2` 安装。按提示选择模式，填写 VPS 内部监听端口（可填范围）、公网地址和公网 UDP 端口，网关模式还会询问客户端的多路径数。FEC 默认开启，可在安装时关闭以减少冗余流量。
 3. 安装成功后，在 Tsubasa 子菜单选择 `3` 查看客户端配置。网关模式请将 `yamabiko.toml` 安全复制到客户端，转发模式请参阅 `client.txt`。两份文件均含密钥，勿上传仓库或公开截图。
 4. 执行 `mb --tsubasa status` 检查进程和本地 UDP 监听，再从外部网络连接验证。子菜单 `5`、`6`、`7` 可启动、停止、重启服务，`8` 查看日志。停止服务会保留开机启动设置。
 
@@ -288,7 +289,7 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 
 **使用 FlClash / Mihomo**
 
-1. 通过 SFTP 将 `yamabiko-socks.toml` 安全复制到运行 FlClash 的电脑。安装与服务端匹配的 [Yamabiko](https://github.com/AFK-in-RL/yamabiko/releases/tag/v1.0.0-rc.2.5)。
+1. 通过 SFTP 将 `yamabiko-socks.toml` 安全复制到运行 FlClash 的电脑。安装与服务端匹配的 [Yamabiko](https://github.com/AFK-in-RL/yamabiko/releases/tag/v300.07)。
 2. Windows 在程序目录用 PowerShell 执行 `.\yamabiko.exe -config .\yamabiko-socks.toml`。Linux 执行 `yamabiko -config yamabiko-socks.toml`。使用期间保持该进程运行，无需在 VPS 上另开 SOCKS5 端口。
 3. 刷新原 Clash 订阅，或导入本地 `clash.yaml`，在 `Proxy` 里手选 `Tsubasa-Yamabiko-17891`。此节点连接本机 `127.0.0.1:17891`。Mihomo 通过 SOCKS5 把流量交给 Yamabiko，后者连接 VPS。开启 TUN 时，请确认 Yamabiko 进程的流量走直连，防止回环。
 4. 若本机端口已占用，执行 `mb --tsubasa sub 18891`，重新复制 SOCKS 配置并刷新 Clash。每台客户端都要运行对应的 Yamabiko，多个网关在同一电脑上使用时请分别指定空闲端口。
@@ -297,7 +298,7 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 
 **直接使用 Yamabiko**
 
-通过 SFTP 复制 `yamabiko-nodes.toml`，以管理员权限执行 `.\yamabiko.exe -config .\yamabiko-nodes.toml` 或 `sudo yamabiko -config yamabiko-nodes.toml`。Windows 的 TUN 模式按上游要求准备 `wintun.dll`。直接导入 `yamabiko.txt` 中的 URI 时，需另行确认客户端的 `tun-addr` 和 FEC。每个网关按单客户端配置，两种运行方式选一种即可。
+通过 SFTP 复制 `yamabiko-nodes.toml`，以管理员权限执行 `.\yamabiko.exe -config .\yamabiko-nodes.toml` 或 `sudo yamabiko -config yamabiko-nodes.toml`。Windows 的 TUN 模式按上游要求准备 `wintun.dll`。直接导入 `yamabiko.txt` 中的 URI 时，需另行确认客户端的 `tun-addr` 和 FEC。同一个客户端的两种运行方式选一种即可；给其他人用请为其单独添加客户端。
 
 **可选的 HTTPS 订阅**
 
@@ -308,6 +309,53 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 **小内存 VPS**
 
 启动时的密钥派生约需 64 MiB，Go 运行时及网络缓冲还会消耗额外内存。脚本综合系统与 cgroup 信息，在有效内存低于 192 MiB、估算余量低于 96 MiB 或无法确认内存时提示风险。这些数值仅用于安装提醒。可在状态页查看当前驻留内存 `VmRSS` 和本次进程的峰值 `VmHWM`。
+
+#### 多客户端网关
+
+v0.3.3 起，新装的网关使用 `/24` 网段和 `peers.toml`，每位使用者有独立的密钥和隧道地址，最多 64 个（上游上限）。服务端不再设共享密码，客户端只能使用分配给自己的地址，彼此默认隔离。
+
+| 操作 | 菜单 / 命令 |
+| --- | --- |
+| 列出客户端 | `18 → 17` 或 `mb --tsubasa clients` |
+| 添加客户端 | `mb --tsubasa client-add <名称>`，文件在 `/opt/musicbox-tsubasa/clients/<名称>/` |
+| 为某人单独发布订阅 | `mb --tsubasa publish <名称>`，撤销用 `unpublish <名称>` |
+| 移除客户端 | `mb --tsubasa client-del <名称>`，其密钥立即失效 |
+
+`default` 是安装时生成的主客户端，沿用原来的顶层文件，供 Clash 本机入口和原有订阅使用，不能移除。增删客户端时网关会重启，在线的客户端几秒内自动重连。
+
+**旧版网关迁移。** v0.3.2 及更早版本安装的网关是 `/30` 单客户端。执行 `mb --tsubasa migrate`（或 `18 → 16`），原客户端保留为 `default`，密钥和 `.2` 地址不变，已经分发出去的 `/30` 客户端配置不用修改就能继续连接。迁移失败会自动还原。
+
+**端口范围与多路径。** 安装时监听端口可填范围，如 `15300-15303`（最多 64 个）。客户端会在各端口之间挑选两个方向上丢包最少的路径，某个端口被封时也能换到其他端口。端口范围要求公网端口与内部端口一致，NAT 机需 1:1 映射整段端口。网关模式会询问客户端的 `paths`（1–8），丢包严重的线路建议设为 2–4。
+
+#### 升级到 300.07
+
+`mb --tsubasa upgrade`（或 `18 → 15`）会把网关、单端口转发和加固通道原地升级到脚本内置的版本。程序先下载并校验，然后替换并重启服务；健康检查不通过时自动换回旧程序。原本已停止的服务升级后保持停止。
+
+- 上游从 300.01 起改用"代数.构建号"的版本号，线协议仍为 1，300.xx 与 1.0.0-rc.2.x 可以互通。
+- **streams 不互通。** rc.3 起 TCP streams 改用条带格式，服务端或 Yamabiko 任一端低于 rc.3 时，连接仍能建立，但 TCP 会退回按包传输，在丢包线路上速度明显下降。请把 Yamabiko 一并升级到 [300.07](https://github.com/AFK-in-RL/yamabiko/releases/tag/v300.07)。
+- 300.xx 的 `-version` 输出末尾多了 `; fec <内核>`，v0.3.2 的校验会把它判为版本不符，因此旧脚本无法安装新版本。请先更新 musicbox。
+
+### Tsubasa 加固通道（中转 ⇄ 落地）
+
+在中转机和落地机之间建立 `tsubasa-tun` 站点隧道（FEC + 多路径）。中转机上的 Realm 规则把远程主机写成 `@别名`，流量就会经隧道转发到落地机。用户端协议（Hysteria2、TUIC、VLESS、Trojan 等）不用做任何改动。iOS 上的 Surge、手机上的 FlClash 等无法运行 Tsubasa 的客户端，也能用上加固后的线路。
+
+```
+用户 ──原协议──> 中转机 Realm :8443 ──> mbtl-jp ══ tsubasa ══ mbtl0 ──> 落地机 :443（sing-box 等）
+```
+
+| 角色 | 入口 | 说明 |
+| --- | --- | --- |
+| 落地端 | Realm 菜单 `15 → 1`，或 `mb --tslink server` | 安装后显示第一台中转机的接入码。之后每增加一台中转机用 `mb --tslink add <名称>` |
+| 中转端 | Realm 菜单 `15 → 5`，或 `mb --tslink join` | 粘贴接入码，给落地机起个别名（如 `jp`） |
+| 转发规则 | Realm 菜单 `2`，远程主机填 `@jp` | 规则列表中会显示 `(@jp)` |
+
+- 落地端为 `/24` + peers，每台中转机有独立的密钥和地址，中转机之间互相隔离。落地端不开网关，也不做 NAT，只让中转机访问本机服务。本机代理需监听通配地址，脚本默认 `::` 或 `0.0.0.0`。
+- 两端都需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`。没有 TUN 的 NAT 容器请先在商家面板开启。
+- 接入码以 `mbtl1:` 开头，包含落地机地址、隧道地址和密钥，请私下传递。`mb --tslink code <名称>` 可重新显示。
+- 落地机有多个公网 IP 时，请填中转机实际访问的那个 IP，并确认它就是落地机发往中转机时使用的源地址。上游服务端监听 `0.0.0.0`，回包按路由选择源地址；源地址不一致时，中转端会收不到回包，接入时会提示"暂未收到响应"。
+- 不使用 `tsubasa-client`。实测它一次只服务一个本地发送方，多个来源同时发送时只有一个能收到回包，不适合多用户中转。
+- 落地端增删中转机会重启服务，已接入的中转机几秒内重连，期间可能丢少量 UDP 包。
+- `mb --tslink status` 查看两端状态，`mb --tslink unlink <别名>` 移除通道（会列出依赖该通道的 Realm 规则）。加固通道与网关使用同一个 `mb --tsubasa upgrade` 升级。
 
 ### NAT 机资源限制
 
@@ -435,8 +483,15 @@ tc qdisc show
 | `mb --tsubasa export` | 仅导出本地 Yamabiko 文件 |
 | `mb --tsubasa sub [端口]` | 导出文件并将本机 SOCKS5 入口并入 Clash，首次默认 17891 |
 | `mb --tsubasa sub-off` | 从 Clash 移除本机入口 |
-| `mb --tsubasa publish` | 在现有 HTTPS 订阅站点开启或查看独立的 Yamabiko 链接 |
-| `mb --tsubasa unpublish` | 撤销原生订阅链接 |
+| `mb --tsubasa publish [名称]` | 在现有 HTTPS 订阅站点开启或查看某客户端独立的 Yamabiko 链接 |
+| `mb --tsubasa unpublish [名称]` | 撤销原生订阅链接 |
+| `mb --tsubasa upgrade` | 原地升级网关、转发与加固通道，失败自动回退 |
+| `mb --tsubasa migrate` | 旧版 `/30` 单客户端网关迁移为多客户端 |
+| `mb --tsubasa clients` | 列出网关客户端 |
+| `mb --tsubasa client-add <名称>` / `client-del <名称>` | 添加或移除网关客户端 |
+| `mb --tslink [status]` | 加固通道菜单或状态 |
+| `mb --tslink server` / `add <名称>` / `code <名称>` | 落地端：安装、新增中转机、重新显示接入码 |
+| `mb --tslink join [别名]` / `unlink <别名>` | 中转端：接入落地机、移除通道 |
 | `vless --firewall-status` | 审计脚本写入的防火墙规则 |
 | `vless --backup [路径]` | 导出配置、用户、密钥和证书备份 |
 | `vless --list-backup <文件>` | 只读查看备份中的协议、端口和用户数 |
@@ -446,7 +501,7 @@ tc qdisc show
 | `vless --udp-limit [接收 发送 [--realm\|--no-realm] \| 0]` | 查看或设置 UDP 端口限速（Mbps） |
 | `vless --help` | 查看命令行帮助 |
 
-**Tsubasa 需单独备份。** `--backup` 和 `--restore` 均不包含 Tsubasa。重装系统前，请将 `/opt/musicbox-tsubasa/` 中的配置和客户端文件另行加密保存。
+**Tsubasa 需单独备份。** `--backup` 和 `--restore` 均不包含 Tsubasa。重装系统前，请将 `/opt/musicbox-tsubasa/` 与 `/opt/musicbox-tslink/` 中的配置和客户端文件另行加密保存。
 
 以下命令可用于常规配置的备份和检查。
 
@@ -523,7 +578,15 @@ vless --backup
 
 ## 更新
 
-已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务。
+已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.3
+
+- Tsubasa 升级到 300.07。修复新版 `-version` 输出导致的安装校验失败，新增原地升级，失败自动回退。
+- 网关改为 `/24` + peers 多客户端，每人独立密钥和订阅；旧版 `/30` 网关可一键迁移，原客户端配置不变。
+- 支持监听端口范围和客户端多路径（`paths`）。
+- 新增 Tsubasa 加固通道：中转机与落地机之间运行站点隧道，Realm 规则的远程主机填 `@别名` 即可经隧道转发 TCP 和 UDP。
+- 运行 `bash tests/test_tsubasa_tslink.sh` 可离线检查版本校验、端口范围、peers 读写和接入码。
 
 ### v0.3.1
 

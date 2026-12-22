@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.3 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.4 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,10 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.4
+#    • 新增 OpenWrt 路由器客户端 router/tsubasa-openwrt.sh：在路由器上运行 Yamabiko 并接入 OpenClash
+#    • 新增 mb --tsubasa router：为路由器建立独立客户端并生成接入码（菜单 18 → 17 → 6）
 #
 #  v0.3.3
 #    • Tsubasa 升级到 300.07：修复新版 -version 输出导致的安装校验失败，新增原地升级（失败自动回退）
@@ -96,10 +100,10 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.3"
+readonly VERSION="0.3.4"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
-readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink"
+readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router"
 
 #───────────────────────────────────────────────────────────────────────────────
 # 脚本更新地址（保留 VLESS_* 环境变量，兼容已安装的旧版本）
@@ -14670,6 +14674,7 @@ readonly TS_SVC="musicbox-tsubasa"
 readonly TS_HOME="${MUSICBOX_TEST_TS_HOME:-/opt/musicbox-tsubasa}"
 readonly TS_CONF="$TS_HOME/server.toml"
 readonly TS_PEERS="$TS_HOME/peers.toml"
+readonly TS_ROUTER_URL="${MUSICBOX_ROUTER_SCRIPT_URL:-https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh}"
 readonly TS_MARK="# Managed by musicbox: tsubasa"
 # 加固通道（tslink）：与网关相互独立的 tsubasa-tun 实例。落地端一个服务，中转端每条通道一个服务。
 readonly TSL_HOME="${MUSICBOX_TEST_TSL_HOME:-/opt/musicbox-tslink}"
@@ -15683,6 +15688,42 @@ _ts_client_show() {
     _ask_yes "在当前终端显示密钥和配置?" && cat "$file"
 }
 
+#───────────────────────────────────────────────────────────────────────────────
+# OpenWrt 路由器客户端：输出接入码，配合仓库内 router/tsubasa-openwrt.sh 使用。
+# 格式 mbrt1,<端点>,<隧道地址/24>,<密钥>,<fec>,<paths>。精简固件未必带 base64，所以用纯文本。
+# 路由器必须独占一个客户端：同一密钥在两台设备上同时使用会互相顶替隧道地址。
+#───────────────────────────────────────────────────────────────────────────────
+_ts_router_code() {  # 客户端名
+    local name="$1" cfg key ep addr paths fec
+    cfg="$(_ts_client_dir "$name")/yamabiko.toml"
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+    key=$(sed -n 's/^password = "\([0-9a-f]\{64\}\)"$/\1/p' "$cfg")
+    ep=$(sed -n 's/^exits = \["musicbox=\([^"]*\)"\]$/\1/p' "$cfg")
+    addr=$(sed -n 's/^tun-addr = "\([0-9.]*\/24\)"$/\1/p' "$cfg")
+    paths=$(sed -n 's/^paths = \([1-8]\)$/\1/p' "$cfg")
+    fec=$(sed -n 's/^fec = \(true\|false\)$/\1/p' "$TS_CONF")
+    [[ -n "$key" && "$key" == "$(_ts_client_key "$name")" && "$ep" == *:* && "$ep" != *,* &&
+       -n "$addr" && -n "$paths" && -n "$fec" ]] || return 1
+    printf 'mbrt1,%s,%s,%s,%s,%s\n' "$ep" "$addr" "$key" "$fec" "$paths"
+}
+
+_ts_router() {  # [客户端名]
+    local name="${1:-router}" code
+    _ts_need_peers || return 1
+    _ts_valid_name "$name" || { _err "名称无效"; return 1; }
+    [[ "$name" != default ]] || {
+        _err "default 留给电脑使用。请为路由器单独建一个客户端，例如 mb --tsubasa router"; return 1; }
+    if [[ -z "$(_ts_peer_get "$TS_PEERS" "$name" ip)" ]]; then
+        _ask_yes "还没有客户端 $name，现在创建? 网关会重启，在线客户端短暂重连" || return 0
+        _ts_client_add "$name" || return 1
+    fi
+    code=$(_ts_router_code "$name") || { _err "无法生成 $name 的接入码"; return 1; }
+    _info "1. 在 OpenWrt / ImmortalWrt 路由器（x86_64 或 aarch64）上执行："
+    printf '\n  curl -fsSL -o /tmp/tsubasa-openwrt.sh %s && sh /tmp/tsubasa-openwrt.sh install\n\n' "$TS_ROUTER_URL" >&2
+    _info "2. 按提示粘贴接入码（含密钥，请私下保存，一个接入码只给一台路由器用）："
+    printf '\n  %s\n\n' "$code" >&2
+}
+
 _ts_clients_menu() {
     local choice name
     while true; do
@@ -15694,6 +15735,7 @@ _ts_clients_menu() {
         _item 3 "查看客户端配置"
         _item 4 "发布该客户端的 Yamabiko HTTPS 订阅"
         _item 5 "撤销该客户端的订阅链接"
+        _item 6 "OpenWrt 路由器接入码（配合 OpenClash）"
         _item 0 "返回"
         read -rp "  请选择: " choice || return 0
         case "$choice" in
@@ -15707,6 +15749,9 @@ _ts_clients_menu() {
                     4) _ts_publish "$name" ;;
                     5) _ts_unpublish "$name" ;;
                 esac ;;
+            6)
+                read -rp "  路由器客户端名称 [router]: " name || continue
+                _ts_router "${name:-router}" ;;
             0) return 0 ;;
             *) _err "无效选择"; continue ;;
         esac
@@ -15733,6 +15778,7 @@ _ts_action() {
         unpublish) _ts_unpublish "${2:-default}" ;;
         migrate) _ts_migrate ;;
         clients) _ts_client_list ;;
+        router) _ts_router "${2:-router}" ;;
         client-add) _ts_client_add "${2:-}" ;;
         client-del) _ts_client_remove "${2:-}" ;;
         client)
@@ -18624,9 +18670,9 @@ case "${1:-}" in
         case "${2:-menu}" in
             menu) tsubasa_menu ;;
             check|status|sub-off|upgrade|migrate|clients) _ts_action "$2" ;;
-            export|publish|unpublish|client|client-add|client-del) _ts_action "$2" "${3:-}" ;;
+            export|publish|unpublish|client|client-add|client-del|router) _ts_action "$2" "${3:-}" ;;
             sub) _ts_action sub "${3:-}" ;;
-            *) _err "用法: $0 --tsubasa [check|status|upgrade|migrate|clients|client-add 名称|client-del 名称|client [名称]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
+            *) _err "用法: $0 --tsubasa [check|status|upgrade|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
         esac
         exit $? ;;
     --tslink)
@@ -18695,6 +18741,7 @@ case "${1:-}" in
   --tsubasa clients         列出网关客户端
   --tsubasa client-add 名称 / client-del 名称
                     添加或移除网关客户端（独立密钥与隧道地址，网关会短暂重启）
+  --tsubasa router [名称]   生成 OpenWrt 路由器的安装命令与接入码（配合 OpenClash，默认名称 router）
   --tslink [status]         Tsubasa 加固通道菜单或状态（中转机 ⇄ 落地机）
   --tslink server           本机安装为落地端
   --tslink add 中转名       落地端新增中转机并显示接入码

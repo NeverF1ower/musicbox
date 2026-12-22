@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.3`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.4`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -11,6 +11,7 @@ musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。�
 | 配置 Realm 端口转发 | 主菜单 `15` |
 | 部署 Tsubasa 隧道 | 主菜单 `18` 或 `mb --tsubasa` |
 | 加固中转机到落地机的线路 | 主菜单 `15 → 15` 或 `mb --tslink` |
+| 路由器 OpenClash 接入 Tsubasa | 主菜单 `18 → 17 → 6` 或 `mb --tsubasa router` |
 
 > 脚本需要 root 权限。不同操作可能修改系统服务、路由、防火墙、证书和内核参数。请只在有权管理的机器上使用，并保留可用的 SSH 或控制台恢复通道。
 
@@ -357,6 +358,52 @@ v0.3.3 起，新装的网关使用 `/24` 网段和 `peers.toml`，每位使用�
 - 落地端增删中转机会重启服务，已接入的中转机几秒内重连，期间可能丢少量 UDP 包。
 - `mb --tslink status` 查看两端状态，`mb --tslink unlink <别名>` 移除通道（会列出依赖该通道的 Realm 规则）。加固通道与网关使用同一个 `mb --tsubasa upgrade` 升级。
 
+### OpenWrt 路由器接入 OpenClash
+
+OpenClash 的内核不支持 Tsubasa 协议。`router/tsubasa-openwrt.sh` 在路由器上运行 Yamabiko，再以本机 SOCKS5 节点的形式接入 OpenClash。家里的手机、电视等设备连上 Wi-Fi 即可使用，无需另装客户端。
+
+```
+LAN 设备 ──> OpenClash ──socks5 127.0.0.1:17891──> yamabiko ══ tsubasa ══> VPS 网关
+```
+
+**要求**
+
+- VPS 上是多客户端网关（见上文，旧版 `/30` 网关请先迁移）。
+- 路由器为 OpenWrt / ImmortalWrt，x86_64 或 aarch64。上游没有 MIPS 和 armv7 程序。
+- 约 18 MB 可用存储空间，已安装 `curl`（OpenClash 自带依赖）。
+- 自动接入需要带「覆写模块」功能的 OpenClash，旧版本会显示节点配置，由你手动添加。
+
+**安装**
+
+1. 在 VPS 上执行 `mb --tsubasa router`（或 `18 → 17 → 6`）。首次执行会为路由器建立独立客户端，然后显示安装命令和以 `mbrt1,` 开头的接入码。
+2. 在路由器上执行显示的命令，粘贴接入码。
+3. 按提示接入并重启 OpenClash，在面板里选择节点 `Tsubasa`。
+
+接入码含密钥，一个接入码只给一台设备使用。同一密钥在两台设备上同时运行会互相顶替。
+
+**路由器上的命令**
+
+| 命令 | 功能 |
+| --- | --- |
+| `tsubasa-router` | 打开菜单 |
+| `tsubasa-router status` / `test` / `logs` | 查看状态、测试隧道、查看日志 |
+| `tsubasa-router openclash [策略组]` | 接入 OpenClash。不写策略组时加入所有手动选择（select）组 |
+| `tsubasa-router openclash-off` | 从 OpenClash 移除 |
+| `tsubasa-router stop` / `start` / `restart` | 停止后看门狗不会再拉起，重启路由器也不会自动运行 |
+| `tsubasa-router update` | 更新到脚本内置的 Yamabiko 版本，检查不通过时换回旧程序。更新脚本本身：重新下载后执行 `sh /tmp/tsubasa-openwrt.sh update` |
+| `tsubasa-router uninstall` | 卸载程序、配置、看门狗和 OpenClash 模块 |
+
+**说明**
+
+- 节点追加在策略组末尾，不改变当前选择，也不加入自动测速组。脚本只新增一个名为 `musicbox_tsubasa` 的覆写模块，不修改订阅和你的自定义脚本。
+- Yamabiko 以 `nobody:nogroup` 运行。OpenClash 的防火墙规则跳过 `nogroup`，因此它连接 VPS 的流量不会被再次代理。
+- 看门狗每 2 分钟经 SOCKS5 访问一次测试网址，连续 3 次失败就重启 Yamabiko，用来处理"进程还在但 SOCKS5 无响应"的情况。仍不恢复时逐步拉长重启间隔，最长约 48 分钟。建议在 OpenClash 中保留 Hysteria2 等节点作为备用。
+- 公网地址是域名时，模块会把它加入 `fake-ip-filter`（黑名单模式），避免解析到 fake-ip。
+- 从 GitHub 下载慢时，可在命令前加 `TR_MIRROR=<加速前缀>`，或用 `TR_FILE=<压缩包路径>` 指定手动下载的文件。两种方式都会核对 SHA-256。
+- 刷写固件后需要重新安装。`mb --tsubasa router` 可随时重新显示同一个接入码。
+
+**FlClash**：v0.9.6 起内核由 mihomo 换成 Concord，同样不支持 Tsubasa。桌面版可按上文「使用 FlClash / Mihomo」用 Yamabiko 桥接，建议先执行 `mb --tsubasa client-add pc`，为电脑使用独立的 `clients/pc/yamabiko-socks.toml`。Yamabiko 没有安卓版，安卓手机请连接上述路由器，或使用经加固通道中转的普通节点。
+
 ### NAT 机资源限制
 
 在「管理协议服务」中设置，修改即时生效、重启后保留：
@@ -488,6 +535,7 @@ tc qdisc show
 | `mb --tsubasa upgrade` | 原地升级网关、转发与加固通道，失败自动回退 |
 | `mb --tsubasa migrate` | 旧版 `/30` 单客户端网关迁移为多客户端 |
 | `mb --tsubasa clients` | 列出网关客户端 |
+| `mb --tsubasa router [名称]` | 生成 OpenWrt 路由器的安装命令与接入码 |
 | `mb --tsubasa client-add <名称>` / `client-del <名称>` | 添加或移除网关客户端 |
 | `mb --tslink [status]` | 加固通道菜单或状态 |
 | `mb --tslink server` / `add <名称>` / `code <名称>` | 落地端：安装、新增中转机、重新显示接入码 |
@@ -579,6 +627,13 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.4
+
+- 新增 [OpenWrt 路由器客户端](#openwrt-路由器接入-openclash) `router/tsubasa-openwrt.sh`：在路由器上运行 Yamabiko 301.01 并接入 OpenClash，带看门狗和更新回退。
+- 新增 `mb --tsubasa router`：为路由器建立独立客户端并生成接入码。
+- VPS 端 Tsubasa 仍为 300.07，与 301.01 客户端互通，已安装的服务无需改动。
+- 运行 `bash tests/test_tsubasa_router.sh` 可离线检查接入码、覆写模块和看门狗。
 
 ### v0.3.3
 

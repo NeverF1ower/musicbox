@@ -52,10 +52,42 @@ parse_code "$(echo "$code" | sed 's/\[2001:db8::1\]/vps.example.org/')" || die "
 write_conf "$CONF" 17891; printf 'port=17891\n' >"$SETTINGS"
 grep -qx 'socks-listen = "127.0.0.1:17891"' "$CONF" || die "SOCKS must listen on loopback only"
 [ "$(conf_domain)" = vps.example.org ] || die "domain detection"
-do_openclash "It's 组" </dev/null 2>/dev/null
-grep -qx "    name: 'It''s 组'" "$OC_MOD" || die "group name quoting"
+# 内核缺失：退回旧写法
+do_openclash "我的 组" </dev/null 2>/dev/null
+grep -qx "    name: '我的 组'" "$OC_MOD" || die "group name"
 grep -qx "    - 'vps.example.org'" "$OC_MOD" || die "fake-ip exclusion"
+[ "$(oc_group)" = "我的 组" ] || die "group read back"
+do_openclash "It's" </dev/null 2>/dev/null && die "unsafe group name accepted"
 do_openclash "" </dev/null 2>/dev/null; grep -qx '    type: select' "$OC_MOD" || die "default group match"
+# v0.3.6 及以前的模块没有 # group= 行
+printf '%s\n[YAML]\nproxy-groups*:\n  where:\n    name: '"'It''s 组'"'\n' "$MARK" >"$OC_MOD"
+[ "$(oc_group)" = "It's 组" ] || die "group of an old module"
+
+# 内核支持 inline：放进独立提供者，追加到 use 末尾
+core="$TR_TEST_ROOT/etc/openclash/core/clash_meta"; mkdir -p "${core%/*}"
+printf '#!/bin/sh\nexit 0\n' >"$core"; chmod 755 "$core"
+do_openclash "" </dev/null 2>/dev/null
+[ "$(grep -c '^ruby_' "$OC_MOD")" = 2 ] && grep -q "g\['type'\] == 'select'" "$OC_MOD" && ! grep -q 'proxies+' "$OC_MOD" || die "provider module"
+[ "$(sed -n '/^\[YAML\]/,$p' "$OC_MOD" | grep -c "'vps.example.org'")" = 1 ] || die "fake-ip exclusion with a provider"
+
+# 名称：国旗缩写、保留设置、拒绝会破坏配置的输入
+printf 'probe=http://example.org/x\n' >>"$SETTINGS"
+do_rename ":us: 美国 [1.5x]" </dev/null 2>/dev/null || die "rename"
+[ "$(sed -n 's/^name=//p' "$SETTINGS")" = "🇺🇸 美国 [1.5x]" ] || die "flag shorthand"
+[ "$(socks_port)" = 17891 ] && [ "$(setting probe)" = http://example.org/x ] || die "rename lost other settings"
+grep -q "'name' => '🇺🇸 美国 \[1.5x\]'" "$OC_MOD" && grep -q "|^🇺🇸 美国 .1.5x.\\$'" "$OC_MOD" || die "renamed node in module"
+for bad in "it's" 'a"b' 'a\b' 'a$b' 'a`b' direct "$(printf '\360\237\207')" "$(printf 'x\277')" "$(printf 'a\033[Db')" "$(printf '%081d' 1)"; do
+    do_rename "$bad" </dev/null 2>/dev/null && die "bad name accepted: $bad"
+done
+[ "$(sed -n 's/^name=//p' "$SETTINGS")" = "🇺🇸 美国 [1.5x]" ] || die "bad name changed the settings"
+
+# 安装流程：接入码 → 端口 → 名称（坏字节重问）→ 接入
+rm "$OC_MOD"; mv "$INIT" "$INIT.keep"; mkdir -p "$TR_TEST_ROOT/etc"; : >"$TR_TEST_ROOT/etc/rc.common"
+( need_root() { :; }; arch_info() { :; }; room_for() { :; }; chown() { :; }; cron_set() { :; }; wait_listen() { return 0; }; listening() { return 1; }
+  probe_wait() { return 0; }; fetch_bin() { cp "$BIN" "$1/yamabiko"; }; write_init() { cp "$INIT.keep" "$1"; }
+  printf '%s\n\n香港\360\237\n:hk: 香港\ny\nn\n' "$code" | do_install "" >/dev/null 2>&1 ) || die "install"
+[ "$(sed -n 's/^name=//p' "$SETTINGS")" = "🇭🇰 香港" ] && grep -q "'name' => '🇭🇰 香港'" "$OC_MOD" || die "name chosen during install"
+write_conf "$CONF" 17891; rm "$INIT.keep"
 echo mine >"$OC_MOD"; do_openclash "" </dev/null 2>/dev/null && die "foreign module overwritten"
 [ "$(cat "$OC_MOD")" = mine ] || die "foreign module changed"
 probe() { return 1; }
@@ -65,5 +97,5 @@ i=0; while [ $i -lt 21 ]; do do_watchdog; i=$((i + 1)); done
 rm "$ETC/stopped"; probe() { return 0; }; do_watchdog; [ ! -f "$STATE" ] || die "state kept after recovery"
 IN
 PATH="$R/stub:$PATH" sh "$TEST_ROOT/router_test.sh" "$R" "$code" "$ROUTER" || exit 1
-pass "router script parses codes strictly, writes the OpenClash module safely, and backs off restarts"
+pass "router script parses codes strictly, names the node, writes the OpenClash module safely, and backs off restarts"
 echo "all router client tests passed"

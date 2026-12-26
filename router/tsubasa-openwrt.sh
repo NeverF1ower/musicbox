@@ -10,6 +10,8 @@
 #  • 进程以 nobody:nogroup 运行。OpenClash 的防火墙规则对 gid 65534 一律放行，因此不会回环
 #  • 看门狗经 SOCKS5 真实访问外网来判断是否存活。yamabiko 的 /healthz 恒为 ok，不能用于判断
 #  • OpenClash 侧只新增一个独立的覆写模块，不修改订阅、已有模块和自定义脚本
+#  • 节点放在一个独立的提供者里，追加到策略组的 use 末尾。mihomo 总是把 proxies 排在 use 前面，
+#    直接写进 proxies 会排到订阅节点之前
 #═══════════════════════════════════════════════════════════════════════════════
 
 # 安装时使用与服务端相同的版本（写在接入码里），update 默认取最新版。
@@ -39,7 +41,9 @@ OC_INIT="$R/etc/init.d/openclash"
 OC_MOD_NAME="musicbox_tsubasa"
 OC_MOD="$R/etc/openclash/overwrite/$OC_MOD_NAME"
 MARK="# Managed by musicbox: tsubasa-router"
-NODE="Tsubasa"
+NODE_DEFAULT="Tsubasa"
+# 提供者名称。用了 include-all 的组按名称排序，U+1FABD 排在几乎所有名称之后
+PROVIDER="🪽Tsubasa"
 
 info() { printf '  \033[36m→\033[0m %s\n' "$*" >&2; }
 ok()   { printf '  \033[32m✓\033[0m %s\n' "$*" >&2; }
@@ -74,6 +78,62 @@ setting() {  # 键 默认值。不 source 配置文件
 }
 
 socks_port() { setting port 17891; }
+
+NODE=$(setting name "$NODE_DEFAULT")
+
+write_settings() {  # 端口 名称。保留自定义的探测网址
+    _probe=$(setting probe "")
+    { printf 'port=%s\nname=%s\n' "$1" "$2"; [ -z "$_probe" ] || printf 'probe=%s\n' "$_probe"; } >"$SETTINGS.new" &&
+        mv -f "$SETTINGS.new" "$SETTINGS"
+}
+
+#── 节点名称 ─────────────────────────────────────────────────────────────────
+flag() {  # 两位国家代码 -> 国旗 emoji（两个区域指示符，U+1F1E6 起）
+    for _l in $(printf '%s' "$1" | tr 'a-z' 'A-Z' | sed 's/./& /g'); do
+        # shellcheck disable=SC2059  # 用八进制转义拼出字节
+        printf "\\360\\237\\207\\$(printf '%o' $(($(printf '%d' "'$_l") + 101)))"
+    done
+}
+
+valid_utf8() {  # 终端里退格删除 emoji 或汉字时可能只删掉半个字，留下的坏字节会让 OpenClash 无法启动
+    if has hexdump; then
+        printf '%s' "$1" | hexdump -v -e '1/1 "%u\n"' | awk '
+            n { if ($1 < lo || $1 > hi) { bad = 1; exit } n--; lo = 128; hi = 191; next }
+            { lo = 128; hi = 191 }
+            $1 < 128 { next }
+            $1 >= 194 && $1 <= 223 { n = 1; next }
+            $1 >= 224 && $1 <= 239 { n = 2; if ($1 == 224) lo = 160; if ($1 == 237) hi = 159; next }
+            $1 >= 240 && $1 <= 244 { n = 3; if ($1 == 240) lo = 144; if ($1 == 244) hi = 143; next }
+            { bad = 1; exit }
+            END { exit (bad || n) ? 1 : 0 }'
+    else
+        ruby -E UTF-8 -e 'exit ARGV[0].dup.force_encoding("UTF-8").valid_encoding?' -- "$1" 2>/dev/null
+    fi
+}
+
+parse_name() {  # 输入 -> N_NAME，把 :us: 换成国旗
+    N_NAME=$(printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    while _cc=$(printf '%s' "$N_NAME" | grep -Eo ':[A-Za-z]{2}:' | head -n 1) && [ -n "$_cc" ]; do
+        N_NAME="${N_NAME%%"$_cc"*}$(flag "$(printf '%s' "$_cc" | tr -d ':')")${N_NAME#*"$_cc"}"
+    done
+    [ -n "$N_NAME" ] || { err "名称不能为空"; return 1; }
+    [ "$(printf '%s' "$N_NAME" | wc -c)" -le 80 ] || { err "名称太长（最多约 25 个汉字）"; return 1; }
+    [ "$(printf '%s' "$N_NAME" | tr -d '\000-\037\177')" = "$N_NAME" ] && valid_utf8 "$N_NAME" || {
+        err "名称里有残缺或不可见的字符，请整行重新输入，不要用退格修改"; return 1; }
+    case "$N_NAME" in *\'*|*\"*|*\\*|*\`*|*'$'*) err "名称不能含引号、反斜杠、反引号和 \$"; return 1 ;; esac
+    case "$(printf '%s' "$N_NAME" | tr 'a-z' 'A-Z')" in
+        DIRECT|REJECT|REJECT-DROP|PASS|PASS-RULE|COMPATIBLE|GLOBAL) err "$N_NAME 是 OpenClash 的保留名称"; return 1 ;;
+    esac
+}
+
+ask_name() {  # 交互输入 -> N_NAME，回车保留当前名称
+    info "节点名称可以带国旗，例如 🇺🇸 美国 Tsubasa。不方便输入国旗时写成 :us: 美国 Tsubasa"
+    while :; do
+        printf '  节点名称 [%s]: ' "$NODE" >&2
+        read -r _n || _n=""
+        parse_name "${_n:-$NODE}" && return 0
+    done
+}
 
 installed() { [ -x "$BIN" ] && [ -f "$CONF" ] && [ -f "$INIT" ] && grep -Fxq "$MARK" "$INIT"; }
 
@@ -315,17 +375,81 @@ print_manual_node() {
   请在 OpenClash 使用的配置里手动加入：
 
   proxies:
-    - {name: $NODE, type: socks5, server: 127.0.0.1, port: $(socks_port), udp: true}
+    - {name: '$NODE', type: socks5, server: 127.0.0.1, port: $(socks_port), udp: true}
 
-  再把 $NODE 加进需要的策略组。
+  再把「$NODE」加进需要的策略组。
 EOF
 }
 
 oc_has_modules() { [ -f "$OC_INIT" ] && grep -q config_overwrite "$OC_INIT" && [ -d "${OC_MOD%/*}" ] && has uci; }
 
+# 当前接入的策略组，空表示所有 select 组。旧版模块没有 # group= 行，从 YAML 里取
+oc_group() {
+    if grep -q '^# group=' "$OC_MOD"; then sed -n 's/^# group=//p' "$OC_MOD" | head -n 1
+    else sed -n "s/^    name: '\(.*\)'\$/\1/p" "$OC_MOD" | sed "s/''/'/g"; fi
+}
+
+# 用内核自带的配置检查确认支持 inline 提供者，不联网
+oc_core_inline() {
+    for _core in "$R/etc/openclash/core/clash_meta" "$R/tmp/etc/openclash/core/clash_meta"; do
+        [ -x "$_core" ] || continue
+        _d=$(mktemp -d "$R/tmp/$NAME.XXXXXX") || return 1
+        cat >"$_d/config.yaml" <<'EOF'
+proxy-providers: {t: {type: inline, payload: [{name: a, type: socks5, server: 127.0.0.1, port: 1080}]}}
+proxy-groups: [{name: g, type: select, use: [t]}]
+rules: ['MATCH,g']
+EOF
+        _wait=""; ! has timeout || _wait="timeout 30"
+        $_wait "$_core" -t -d "$_d" -f "$_d/config.yaml" >/dev/null 2>&1; _rc=$?
+        rm -rf "$_d"
+        return $_rc
+    done
+    return 1
+}
+
+oc_write_last() {  # 策略组
+    # 正则里把名称中的特殊字符写成 .，避免转义在各版本 OpenClash 中的差异
+    _rx=$(printf '%s' "$NODE" | sed 's/[][().*+?^{}|/]/./g')
+    if [ -n "$1" ]; then _cond="g['name'] == '$1'"; else _cond="g['type'] == 'select'"; fi
+    printf '[Overwrite]\n'
+    printf 'ruby_merge_hash "$CONFIG_FILE" "[%s]" "%s"\n' "'proxy-providers'" \
+        "'$PROVIDER' => {'type' => 'inline', 'payload' => [{'name' => '$NODE', 'type' => 'socks5', 'server' => '127.0.0.1', 'port' => $(socks_port), 'udp' => true}]}"
+    # 选中的组：追加到 use 末尾，组内有 filter 时放行本节点。
+    # 其余组：include-all 会自动包含所有提供者，用 exclude-filter 排除，避免进入自动测速组。
+    printf 'ruby_edit "$CONFIG_FILE" "[%s]" "%s"\n' "'proxy-groups'" \
+        "(Value['proxy-groups'] || []).map{|g| if g.is_a?(Hash) then if $_cond then g['use'] = (g['use'].is_a?(Array) ? g['use'] : []).reject{|x| x == '$PROVIDER'} + ['$PROVIDER']; if g['filter'].is_a?(String) && !g['filter'].empty? then g['filter'] = g['filter'] + '|^$_rx\$'; end; elsif g['include-all'] || g['include-all-providers'] then g['exclude-filter'] = (g['exclude-filter'].to_s.empty? ? '' : g['exclude-filter'].to_s + '|') + '^$_rx\$'; end; end; g}"
+}
+
+oc_write_plain() {  # 策略组。内核不支持 inline 时的写法，会排在订阅节点之前
+    if [ -n "$1" ]; then _where="name: '$1'"; else _where="type: select"; fi
+    printf "[YAML]\nproxies+:\n  - name: '%s'\n    type: socks5\n    server: 127.0.0.1\n    port: %s\n    udp: true\n" "$NODE" "$(socks_port)"
+    printf "proxy-groups*:\n  where:\n    %s\n  set:\n    proxies+:\n      - '%s'\n" "$_where" "$NODE"
+}
+
+oc_attach() {  # 策略组
+    _g="$1"; _last=yes
+    oc_core_inline || _last=no
+    {
+        printf '%s\n# group=%s\n# 新增本机节点并放到策略组最后，不改变任何组当前的选择\n' "$MARK" "$_g"
+        if [ "$_last" = yes ]; then oc_write_last "$_g"; else oc_write_plain "$_g"; fi
+        # 服务器是域名时排除 fake-ip，否则 yamabiko 会解析到假地址
+        if _dom=$(conf_domain); then
+            [ "$_last" = no ] || printf '[YAML]\n'
+            printf 'dns:\n  fake-ip-filter+:\n    - %s\n' "'$_dom'"
+        fi
+    } >"$OC_MOD.new" && chmod 644 "$OC_MOD.new" && mv -f "$OC_MOD.new" "$OC_MOD" || return 1
+    _s="openclash.$OC_MOD_NAME"
+    uci -q delete "$_s"
+    uci set "$_s=config_overwrite" && uci set "$_s.name=$OC_MOD_NAME" && uci set "$_s.type=file" &&
+        uci set "$_s.enable=1" && uci set "$_s.order=90" && uci add_list "$_s.config=all" &&
+        uci commit openclash || { err "写入 OpenClash 设置失败"; return 1; }
+    if [ -n "$_g" ]; then ok "已接入 OpenClash：节点「$NODE」加入策略组「$_g」"
+    else ok "已接入 OpenClash：节点「$NODE」加入所有手动选择（select）策略组"; fi
+    [ "$_last" = yes ] || warn "OpenClash 内核缺失或版本较旧，节点可能排在订阅节点前面。更新内核后重新执行 $NAME openclash"
+}
+
 do_openclash() {  # [策略组名]，不填则加入所有 select 组
     need_installed || return 1
-    _g="${1:-}"
     if ! oc_has_modules; then
         warn "没有检测到支持「覆写模块」的 OpenClash，无法自动接入"
         print_manual_node; return 1
@@ -333,37 +457,30 @@ do_openclash() {  # [策略组名]，不填则加入所有 select 组
     if [ -e "$OC_MOD" ] && ! grep -Fxq "$MARK" "$OC_MOD"; then
         err "$OC_MOD 不是本脚本创建的，拒绝覆盖"; return 1
     fi
-    case "$_g" in *'$'*|*'
+    case "${1:-}" in *'$'*|*\'*|*\"*|*\\*|*\`*|*'
 '*) err "策略组名称含不支持的字符"; return 1 ;; esac
-    if [ -n "$_g" ]; then
-        _where="name: '$(printf '%s' "$_g" | sed "s/'/''/g")'"
-    else
-        _where="type: select"
+    oc_attach "${1:-}" || return 1
+    oc_restart
+}
+
+do_rename() {  # [新名称]
+    need_installed || return 1
+    if [ -n "${1:-}" ]; then parse_name "$1" || return 1; else ask_name; fi
+    _old="$NODE"; NODE="$N_NAME"
+    write_settings "$(socks_port)" "$NODE" || return 1
+    if ! oc_attached; then ok "节点名称：$NODE"; return 0; fi
+    if ! oc_has_modules || ! oc_attach "$(oc_group)"; then
+        NODE="$_old"; write_settings "$(socks_port)" "$NODE"; err "未能更新 OpenClash，名称保持 $NODE"; return 1
     fi
-    {
-        printf '%s\n' "$MARK"
-        printf '# 新增本机 Tsubasa 节点，并追加到策略组末尾。不改变任何组当前的选择。\n[YAML]\n'
-        printf 'proxies+:\n  - name: %s\n    type: socks5\n    server: 127.0.0.1\n    port: %s\n    udp: true\n' \
-            "$NODE" "$(socks_port)"
-        printf 'proxy-groups*:\n  where:\n    %s\n  set:\n    proxies+:\n      - %s\n' "$_where" "$NODE"
-        # 服务器是域名时排除 fake-ip，否则 yamabiko 会解析到假地址
-        if _dom=$(conf_domain); then printf 'dns:\n  fake-ip-filter+:\n    - %s\n' "'$_dom'"; fi
-    } >"$OC_MOD.new" && chmod 644 "$OC_MOD.new" && mv -f "$OC_MOD.new" "$OC_MOD" || return 1
-    _s="openclash.$OC_MOD_NAME"
-    uci -q delete "$_s"
-    uci set "$_s=config_overwrite" && uci set "$_s.name=$OC_MOD_NAME" && uci set "$_s.type=file" &&
-        uci set "$_s.enable=1" && uci set "$_s.order=90" && uci add_list "$_s.config=all" &&
-        uci commit openclash || { err "写入 OpenClash 设置失败"; return 1; }
-    if [ -n "$_g" ]; then ok "已接入 OpenClash：节点 $NODE 加入策略组「$_g」"
-    else ok "已接入 OpenClash：节点 $NODE 加入所有手动选择（select）策略组"; fi
+    [ "$_old" = "$NODE" ] || info "改名后，正在使用「$_old」的策略组会回到组内第一个节点，请重新选择"
     oc_restart
 }
 
 oc_restart() {
     if ask_yes "现在重启 OpenClash 使其生效? 全屋网络会中断约半分钟"; then
-        "$OC_INIT" restart >/dev/null 2>&1 && ok "OpenClash 已重启，请在面板里选择节点 $NODE"
+        "$OC_INIT" restart >/dev/null 2>&1 && ok "OpenClash 已重启，请在面板里选择节点「$NODE」"
     else
-        info "稍后在 OpenClash 页面点「应用配置」或重启即可生效，然后在面板里选择节点 $NODE"
+        info "稍后在 OpenClash 页面点「应用配置」或重启即可生效，然后在面板里选择节点「$NODE」"
     fi
 }
 
@@ -373,7 +490,7 @@ do_openclash_off() {
     oc_attached || { info "未接入 OpenClash"; return 0; }
     rm -f "$OC_MOD"
     if has uci; then uci -q delete "openclash.$OC_MOD_NAME" && uci commit openclash; fi
-    ok "已从 OpenClash 移除节点 $NODE"
+    ok "已从 OpenClash 移除节点「$NODE」"
     [ "${1:-}" = quiet ] || oc_restart
 }
 
@@ -413,6 +530,7 @@ do_install() {
     _p="${_p:-$(socks_port)}"
     is_port "$_p" && [ "$_p" -ge 1024 ] || { err "端口应在 1024–65535 之间"; return 1; }
     if listening "$_p" && { [ "$_re" = no ] || [ "$_p" != "$(socks_port)" ]; }; then err "端口 $_p 已被占用"; return 1; fi
+    ask_name
     room_for 18000 || return 1
 
     _t=$(mktemp -d "$R/tmp/$NAME.XXXXXX") || return 1
@@ -429,8 +547,8 @@ do_install() {
     # 经 /usr/bin 下的链接运行时 $0 就是已安装的脚本，内容相同则不复制
     cmp -s "$0" "$SELF" || cp "$0" "$SELF" || return 1
     chmod 755 "$SELF"
-    _probe=$(setting probe "")
-    { printf 'port=%s\n' "$_p"; [ -z "$_probe" ] || printf 'probe=%s\n' "$_probe"; } >"$SETTINGS"
+    NODE="$N_NAME"
+    write_settings "$_p" "$NODE" || return 1
     (umask 077; write_conf "$_t/conf" "$_p") || return 1
     # 密钥只有 root 和服务所在的组可读
     if ! { cp "$_t/yamabiko" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN" &&
@@ -457,20 +575,25 @@ do_install() {
     fi
     if oc_attached; then
         # 端口或服务器可能变了，按新值重写模块，保留原来选择的策略组
-        do_openclash "$(sed -n "s/^    name: '\(.*\)'\$/\1/p" "$OC_MOD" | sed "s/''/'/g")"
+        do_openclash "$(oc_group)"
     elif oc_has_modules; then
-        ask_yes "把节点 $NODE 接入 OpenClash 的所有手动选择（select）策略组?" && do_openclash ""
+        ask_yes "把节点「$NODE」接入 OpenClash，放在所有手动选择（select）策略组的最后?" && do_openclash ""
     else
         print_manual_node
     fi
-    info "以后用 $NAME 命令管理（status / test / logs / update / uninstall）"
+    info "以后用 $NAME 命令管理（status / test / logs / rename / update / uninstall）"
+}
+
+# 从新下载的脚本执行时，顺便更新已安装的脚本
+sync_self() {
+    case "$0" in *tsubasa-openwrt.sh) ;; *) return 0 ;; esac
+    [ ! -f "$0" ] || ! installed || cmp -s "$0" "$SELF" || { cp "$0" "$SELF" && chmod 755 "$SELF"; }
 }
 
 do_update() {  # [版本]，默认最新版
     need_root; need_installed && need_curl || return 1
     _cur=$(bin_version)
-    # 从新下载的脚本执行时，顺便更新已安装的脚本
-    if [ -f "$0" ] && ! cmp -s "$0" "$SELF"; then cp "$0" "$SELF" && chmod 755 "$SELF"; fi
+    sync_self
     _want="${1:-}"; _want=${_want#v}
     if [ -n "$_want" ]; then
         rel_ge "$_want" "$YB_MIN" || { err "版本号应形如 $YB_VER，最低 $YB_MIN"; return 1; }
@@ -545,7 +668,7 @@ do_status() {
     else err "进程没有运行"; fi
     [ -f "$ETC/stopped" ] || do_test
     if grep -q "$CRON_TAG\$" "$CRON" 2>/dev/null; then ok "看门狗已开启"; else warn "看门狗未开启"; fi
-    if oc_attached; then ok "已接入 OpenClash（覆写模块 $OC_MOD_NAME）"; else info "未接入 OpenClash"; fi
+    if oc_attached; then ok "已接入 OpenClash，节点名称「$NODE」"; else info "未接入 OpenClash"; fi
     return 0
 }
 
@@ -566,8 +689,9 @@ usage() {
 用法: $NAME <命令>
   install [接入码]     安装，或用新接入码覆盖（接入码在 VPS 上用 mb --tsubasa router 获取）
   update [版本]        更新 yamabiko，默认最新版，失败自动换回；VPS 仍是旧协议时会拦住
-  openclash [策略组]   接入 OpenClash；不写策略组则加入所有手动选择组
+  openclash [策略组]   接入 OpenClash；不写策略组则加入所有手动选择组，放在组内最后
   openclash-off        从 OpenClash 移除
+  rename [名称]        修改节点名称，可带国旗（:us: 会换成 🇺🇸）
   status | test | logs | start | stop | restart | uninstall
 下载慢时: TR_MIRROR=<GitHub 加速前缀> 或 TR_FILE=<本地压缩包>，都会核对 SHA-256
 EOF
@@ -577,7 +701,7 @@ menu() {
     while :; do
         printf '\n  Tsubasa 路由器客户端（yamabiko → OpenClash）\n' >&2
         printf '   1 安装 / 更换接入码\n   2 状态\n   3 接入 OpenClash\n   4 从 OpenClash 移除\n   5 更新 yamabiko\n' >&2
-        printf '   6 重启\n   7 停止\n   8 日志\n   9 卸载\n   0 退出\n  请选择: ' >&2
+        printf '   6 重启\n   7 停止\n   8 日志\n   9 卸载\n  10 修改节点名称\n   0 退出\n  请选择: ' >&2
         read -r _m || return 0
         case "$_m" in
             1) ( do_install "" ) ;;
@@ -589,6 +713,7 @@ menu() {
             7) do_service stop ;;
             8) do_logs ;;
             9) do_uninstall ;;
+            10) do_rename "" ;;
             0) return 0 ;;
             *) err "无效选择" ;;
         esac
@@ -597,10 +722,11 @@ menu() {
 
 [ -z "${TR_TEST_SOURCE:-}" ] || return 0
 case "${1:-menu}" in
-    menu) need_root; menu ;;
+    menu) need_root; sync_self; menu ;;
     install) do_install "${2:-}" ;;
     update) do_update "${2:-}" ;;
-    openclash) need_root; do_openclash "${2:-}" ;;
+    openclash) need_root; sync_self; do_openclash "${2:-}" ;;
+    rename) need_root; sync_self; do_rename "${2:-}" ;;
     openclash-off) need_root; do_openclash_off ;;
     status) do_status ;;
     test) do_test ;;

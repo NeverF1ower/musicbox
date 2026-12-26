@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.6`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.7`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -392,8 +392,9 @@ LAN 设备 ──> OpenClash ──socks5 127.0.0.1:17891──> yamabiko ══
 **安装**
 
 1. 在 VPS 上执行 `mb --tsubasa router`（或 `18 → 17 → 6`）。首次执行会为路由器建立独立客户端，然后显示安装命令和以 `mbrt2,` 开头的接入码。接入码带有服务端版本，路由器会安装同一版本的 Yamabiko。
-2. 在路由器上执行显示的命令，粘贴接入码。
-3. 按提示接入并重启 OpenClash，在面板里选择节点 `Tsubasa`。
+2. 在路由器上执行显示的命令，粘贴接入码，SOCKS5 端口直接回车。
+3. 填写节点名称，可以带国旗。不方便输入 emoji 时写国家代码，如 `:us: 美国 Tsubasa` 会变成 `🇺🇸 美国 Tsubasa`。直接回车使用 `Tsubasa`。
+4. 按提示接入并重启 OpenClash，在面板里选择这个节点，它在各策略组的最后。
 
 接入码含密钥，一个接入码只给一台设备使用。同一密钥在两台设备上同时运行会互相顶替。
 
@@ -404,6 +405,7 @@ LAN 设备 ──> OpenClash ──socks5 127.0.0.1:17891──> yamabiko ══
 | `tsubasa-router` | 打开菜单 |
 | `tsubasa-router status` / `test` / `logs` | 查看状态、测试隧道、查看日志 |
 | `tsubasa-router openclash [策略组]` | 接入 OpenClash。不写策略组时加入所有手动选择（select）组 |
+| `tsubasa-router rename [名称]` | 修改节点名称。改名后，正在使用它的策略组需要重新选择 |
 | `tsubasa-router openclash-off` | 从 OpenClash 移除 |
 | `tsubasa-router stop` / `start` / `restart` | 停止后看门狗不会再拉起，重启路由器也不会自动运行 |
 | `tsubasa-router update [版本]` | 更新 Yamabiko，默认最新版，检查不通过时换回旧程序。更新脚本本身：重新下载后执行 `sh /tmp/tsubasa-openwrt.sh update` |
@@ -411,7 +413,7 @@ LAN 设备 ──> OpenClash ──socks5 127.0.0.1:17891──> yamabiko ══
 
 **说明**
 
-- 节点追加在策略组末尾，不改变当前选择，也不加入自动测速组。脚本只新增一个名为 `musicbox_tsubasa` 的覆写模块，不修改订阅和你的自定义脚本。
+- 节点放在独立的提供者 `🪽Tsubasa` 里，排在策略组最后，不改变已选的节点，也不加入自动测速组。内核过旧时改为直接写入策略组，可能排在订阅节点前面，安装时会提示。脚本只新增一个名为 `musicbox_tsubasa` 的覆写模块，不修改订阅和你的自定义脚本。
 - Yamabiko 以 `nobody:nogroup` 运行。OpenClash 的防火墙规则跳过 `nogroup`，因此它连接 VPS 的流量不会被再次代理。
 - 看门狗每 2 分钟经 SOCKS5 访问一次测试网址，连续 3 次失败就重启 Yamabiko，用来处理"进程还在但 SOCKS5 无响应"的情况。仍不恢复时逐步拉长重启间隔，最长约 48 分钟。建议在 OpenClash 中保留 Hysteria2 等节点作为备用。
 - 公网地址是域名时，模块会把它加入 `fake-ip-filter`（黑名单模式），避免解析到 fake-ip。
@@ -643,6 +645,12 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.7
+
+- 路由器客户端的节点名称可在安装时填写，支持国旗 emoji，之后用 `tsubasa-router rename` 修改。
+- 节点固定排在 OpenClash 策略组最后。此前在使用订阅提供者（`use`、`include-all`）的组里会排到订阅节点前面，`include-all` 的自动测速组也会包含它。
+- 已安装的路由器：重新下载脚本后执行 `sh /tmp/tsubasa-openwrt.sh rename`，再重启 OpenClash。
 
 ### v0.3.6
 

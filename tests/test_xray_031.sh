@@ -16,7 +16,7 @@ _sb_uses_legacy_domain_strategy(){ return 1; }
 _listen_addr(){ echo 127.0.0.1; }
 svc(){ fail "unexpected service action $*"; }
 init_db || fail init
-[[ "$VERSION" == 0.3.7 ]] || fail version
+[[ "$VERSION" == 0.3.8 ]] || fail version
 id=00000000-0000-4000-8000-000000000007
 XR_ENC=mlkem768x25519plus.native.0rtt.TEST
 XR_DEC=mlkem768x25519plus.native.600s.PRIVATE

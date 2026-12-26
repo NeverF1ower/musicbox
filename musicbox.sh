@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.7 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.8 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,9 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.8
+#    • 路由器客户端可同时接入多台 VPS，每台一个节点（同一条安装命令，已安装时选择添加或替换）
 #
 #  v0.3.7
 #    • 路由器客户端：节点名称可自定义（支持国旗 emoji），并固定排在 OpenClash 策略组最后
@@ -111,7 +114,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.7"
+readonly VERSION="0.3.8"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router+ts-latest"
@@ -15831,7 +15834,7 @@ _ts_router() {  # [客户端名]
     code=$(_ts_router_code "$name") || { _err "无法生成 $name 的接入码"; return 1; }
     _info "1. 在 OpenWrt / ImmortalWrt 路由器（x86_64 或 aarch64）上执行："
     printf '\n  curl -fsSL -o /tmp/tsubasa-openwrt.sh %s && sh /tmp/tsubasa-openwrt.sh install\n\n' "$TS_ROUTER_URL" >&2
-    _info "2. 按提示粘贴接入码（含密钥，请私下保存，一个接入码只给一台路由器用）："
+    _info "2. 按提示粘贴接入码（含密钥，请私下保存，一个接入码只给一台路由器用）。路由器上已有其他 VPS 的节点时会问你添加还是替换："
     printf '\n  %s\n\n' "$code" >&2
 }
 

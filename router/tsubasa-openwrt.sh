@@ -6,6 +6,7 @@
 #
 #    LAN 设备 ──> OpenClash(mihomo) ──socks5 127.0.0.1──> yamabiko ══ tsubasa ══> VPS 网关
 #
+#  • 可接入多台 VPS，每台一个节点、一个 yamabiko 进程、一个 SOCKS5 端口，程序文件共用
 #  • 只依赖 OpenWrt 自带的 BusyBox 与 curl（OpenClash 本身就依赖 curl）
 #  • 进程以 nobody:nogroup 运行。OpenClash 的防火墙规则对 gid 65534 一律放行，因此不会回环
 #  • 看门狗经 SOCKS5 真实访问外网来判断是否存活。yamabiko 的 /healthz 恒为 ok，不能用于判断
@@ -30,18 +31,14 @@ LIB="$R/usr/lib/$NAME"
 BIN="$LIB/yamabiko"
 SELF="$LIB/tsubasa-openwrt.sh"
 ETC="$R/etc/$NAME"
-CONF="$ETC/yamabiko.toml"
-SETTINGS="$ETC/settings"
 INIT="$R/etc/init.d/$NAME"
 LINK="$R/usr/bin/$NAME"
 CRON="$R/etc/crontabs/root"
 CRON_TAG="#$NAME-watchdog"
-STATE="$R/tmp/$NAME.state"
 OC_INIT="$R/etc/init.d/openclash"
 OC_MOD_NAME="musicbox_tsubasa"
 OC_MOD="$R/etc/openclash/overwrite/$OC_MOD_NAME"
 MARK="# Managed by musicbox: tsubasa-router"
-NODE_DEFAULT="Tsubasa"
 # 提供者名称。用了 include-all 的组按名称排序，U+1FABD 排在几乎所有名称之后
 PROVIDER="🪽Tsubasa"
 
@@ -77,9 +74,56 @@ setting() {  # 键 默认值。不 source 配置文件
     printf '%s\n' "${_v:-$2}"
 }
 
-socks_port() { setting port 17891; }
+#── 节点 ─────────────────────────────────────────────────────────────────────
+# 节点 1 的文件直接放在 $ETC（与单节点版本相同），其余在 $ETC/nodes/<编号>。
+MAX_NODES=8
 
-NODE=$(setting name "$NODE_DEFAULT")
+node_dir() { if [ "$1" = 1 ]; then printf '%s\n' "$ETC"; else printf '%s/nodes/%s\n' "$ETC" "$1"; fi; }
+
+nodes() {
+    _x=1
+    while [ "$_x" -le "$MAX_NODES" ]; do
+        [ ! -f "$(node_dir "$_x")/yamabiko.toml" ] || printf '%s\n' "$_x"
+        _x=$((_x + 1))
+    done
+}
+
+node_count() { nodes | wc -l | tr -d ' '; }
+
+use_node() {  # 编号
+    N=$1; _nd=$(node_dir "$N")
+    CONF="$_nd/yamabiko.toml"; SETTINGS="$_nd/settings"
+    if [ "$N" = 1 ]; then STATE="$R/tmp/$NAME.state"; NODE=$(setting name Tsubasa)
+    else STATE="$R/tmp/$NAME.state.$N"; NODE=$(setting name "Tsubasa $N"); fi
+}
+
+socks_port() { setting port $((17890 + N)); }
+
+each_node() {  # 命令...  在子 shell 里对每个节点执行，任一失败则返回失败
+    _bad=0
+    for _e in $(nodes); do ( use_node "$_e"; "$@" ) || _bad=1; done
+    return $_bad
+}
+
+node_name() { printf '%s\n' "$NODE"; }
+quoted_name() { printf '「%s」' "$NODE"; }
+
+node_line() { printf '   %s  %s    127.0.0.1:%s → %s\n' "$N" "$NODE" "$(socks_port)" "$(conf_server)" >&2; }
+
+pick_node() {  # 提示语 [编号]。只有一个节点时直接选中
+    if [ "$(node_count)" = 1 ]; then use_node "$(nodes)"; return 0; fi
+    _k="${2:-}"
+    if [ -z "$_k" ]; then
+        each_node node_line
+        printf '  %s（编号，回车取消）: ' "$1" >&2
+        read -r _k || _k=""
+        [ -n "$_k" ] || { info "已取消"; return 1; }
+    fi
+    nodes | grep -Fxq "$_k" || { err "没有编号为 $_k 的节点"; return 1; }
+    use_node "$_k"
+}
+
+use_node 1
 
 write_settings() {  # 端口 名称。保留自定义的探测网址
     _probe=$(setting probe "")
@@ -124,6 +168,9 @@ parse_name() {  # 输入 -> N_NAME，把 :us: 换成国旗
     case "$(printf '%s' "$N_NAME" | tr 'a-z' 'A-Z')" in
         DIRECT|REJECT|REJECT-DROP|PASS|PASS-RULE|COMPATIBLE|GLOBAL) err "$N_NAME 是 OpenClash 的保留名称"; return 1 ;;
     esac
+    if (_self=$N; for _e in $(nodes); do use_node "$_e"; [ "$N" = "$_self" ] || node_name; done) | grep -Fxq -- "$N_NAME"; then
+        err "已有节点叫「$N_NAME」，请换一个名称"; return 1
+    fi
 }
 
 ask_name() {  # 交互输入 -> N_NAME，回车保留当前名称
@@ -288,18 +335,24 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-    [ -x "$BIN" ] && [ -f "$CONF" ] || return 1
-    procd_open_instance
-    procd_set_param command "$BIN" -config "$CONF"
-    # gid 65534：OpenClash 的规则跳过该组，yamabiko 到 VPS 的流量不会再被代理一次
-    procd_set_param user nobody
-    procd_set_param group nogroup
-    procd_set_param limits nofile="65535 65535"
-    procd_set_param respawn 3600 5 0
-    procd_set_param no_new_privs 1
-    procd_set_param stdout 1
-    procd_set_param stderr 1
-    procd_close_instance
+    local conf id
+    [ -x "$BIN" ] || return 1
+    for conf in "$ETC/yamabiko.toml" "$ETC"/nodes/*/yamabiko.toml; do
+        [ -f "\$conf" ] || continue
+        id="\${conf%/yamabiko.toml}"; id="\${id##*/}"
+        case "\$id" in [0-9]*) ;; *) id=1 ;; esac
+        procd_open_instance "node\$id"
+        procd_set_param command "$BIN" -config "\$conf"
+        # gid 65534：OpenClash 的规则跳过该组，yamabiko 到 VPS 的流量不会再被代理一次
+        procd_set_param user nobody
+        procd_set_param group nogroup
+        procd_set_param limits nofile="65535 65535"
+        procd_set_param respawn 3600 5 0
+        procd_set_param no_new_privs 1
+        procd_set_param stdout 1
+        procd_set_param stderr 1
+        procd_close_instance
+    done
 }
 EOF
     chmod 755 "$1"
@@ -315,6 +368,14 @@ wait_listen() {
     done
     return 1
 }
+
+# 有一个节点在监听即可。其余的可能只是对应的 VPS 连不上
+any_listen() {
+    for _e in $(nodes); do ( use_node "$_e"; wait_listen ) && return 0; done
+    return 1
+}
+
+down_nodes() { listening "$(socks_port)" || quoted_name; }
 
 # 经 SOCKS5 真实访问一次。域名在隧道另一端解析，所以同时验证了 DNS。
 probe() {
@@ -351,35 +412,46 @@ do_watchdog() {
     installed || return 0
     "$INIT" enabled 2>/dev/null || return 0
     [ ! -f "$ETC/stopped" ] || return 0
+    for _e in $(nodes); do ( use_node "$_e"; watch_node ) & done
+    wait
+}
+
+watch_node() {
     _fails=0; _limit=3
     [ ! -f "$STATE" ] || read -r _fails _limit <"$STATE"
     case "$_fails" in ''|*[!0-9]*) _fails=0 ;; esac
     case "$_limit" in ''|*[!0-9]*) _limit=3 ;; esac
     if probe; then
-        [ ! -f "$STATE" ] || { logger -t "$NAME" "隧道已恢复"; rm -f "$STATE"; }
+        [ ! -f "$STATE" ] || { logger -t "$NAME" "节点「$NODE」已恢复"; rm -f "$STATE"; }
         return 0
     fi
     _fails=$((_fails + 1))
     if [ "$_fails" -ge "$_limit" ]; then
-        logger -t "$NAME" "经 SOCKS5 连续 $_fails 次无法访问外网，重启 yamabiko"
-        "$INIT" restart
+        logger -t "$NAME" "节点「$NODE」连续 $_fails 次无法访问外网，重启它的 yamabiko"
+        restart_node
         _fails=0; _limit=$((_limit * 2)); [ "$_limit" -le 24 ] || _limit=24
     fi
     printf '%s %s\n' "$_fails" "$_limit" >"$STATE"
 }
 
+# 多节点时只结束本节点的进程，由 procd 在 5 秒后拉起，不影响其他节点
+restart_node() {
+    if [ "$(node_count)" -gt 1 ] && _pid=$(pgrep -f "^$BIN -config $CONF\$" 2>/dev/null) && [ -n "$_pid" ]; then
+        # shellcheck disable=SC2086
+        kill -9 $_pid
+    else
+        "$INIT" restart
+    fi
+}
+
 #── OpenClash ────────────────────────────────────────────────────────────────
 print_manual_node() {
-    cat >&2 <<EOF
-
-  请在 OpenClash 使用的配置里手动加入：
-
-  proxies:
-    - {name: '$NODE', type: socks5, server: 127.0.0.1, port: $(socks_port), udp: true}
-
-  再把「$NODE」加进需要的策略组。
-EOF
+    printf '\n  请在 OpenClash 使用的配置里手动加入：\n\n  proxies:\n' >&2
+    each_node manual_line
+    printf '\n  再把它们加进需要的策略组。\n' >&2
 }
+
+manual_line() { printf "    - {name: '%s', type: socks5, server: 127.0.0.1, port: %s, udp: true}\n" "$NODE" "$(socks_port)" >&2; }
 
 oc_has_modules() { [ -f "$OC_INIT" ] && grep -q config_overwrite "$OC_INIT" && [ -d "${OC_MOD%/*}" ] && has uci; }
 
@@ -407,13 +479,16 @@ EOF
     return 1
 }
 
+oc_payload() { printf "{'name' => '%s', 'type' => 'socks5', 'server' => '127.0.0.1', 'port' => %s, 'udp' => true}, " "$NODE" "$(socks_port)"; }
+
 oc_write_last() {  # 策略组
     # 正则里把名称中的特殊字符写成 .，避免转义在各版本 OpenClash 中的差异
-    _rx=$(printf '%s' "$NODE" | sed 's/[][().*+?^{}|/]/./g')
+    _rx="(?:$(each_node node_name | sed 's/[][().*+?^{}|/]/./g' | tr '\n' '|' | sed 's/|$//'))"
+    _pl=$(each_node oc_payload); _pl=${_pl%, }
     if [ -n "$1" ]; then _cond="g['name'] == '$1'"; else _cond="g['type'] == 'select'"; fi
     printf '[Overwrite]\n'
     printf 'ruby_merge_hash "$CONFIG_FILE" "[%s]" "%s"\n' "'proxy-providers'" \
-        "'$PROVIDER' => {'type' => 'inline', 'payload' => [{'name' => '$NODE', 'type' => 'socks5', 'server' => '127.0.0.1', 'port' => $(socks_port), 'udp' => true}]}"
+        "'$PROVIDER' => {'type' => 'inline', 'payload' => [$_pl]}"
     # 选中的组：追加到 use 末尾，组内有 filter 时放行本节点。
     # 其余组：include-all 会自动包含所有提供者，用 exclude-filter 排除，避免进入自动测速组。
     printf 'ruby_edit "$CONFIG_FILE" "[%s]" "%s"\n' "'proxy-groups'" \
@@ -422,9 +497,16 @@ oc_write_last() {  # 策略组
 
 oc_write_plain() {  # 策略组。内核不支持 inline 时的写法，会排在订阅节点之前
     if [ -n "$1" ]; then _where="name: '$1'"; else _where="type: select"; fi
-    printf "[YAML]\nproxies+:\n  - name: '%s'\n    type: socks5\n    server: 127.0.0.1\n    port: %s\n    udp: true\n" "$NODE" "$(socks_port)"
-    printf "proxy-groups*:\n  where:\n    %s\n  set:\n    proxies+:\n      - '%s'\n" "$_where" "$NODE"
+    printf '[YAML]\nproxies+:\n'
+    each_node oc_plain_proxy
+    printf 'proxy-groups*:\n  where:\n    %s\n  set:\n    proxies+:\n' "$_where"
+    each_node oc_plain_name
 }
+
+oc_plain_proxy() { printf "  - name: '%s'\n    type: socks5\n    server: 127.0.0.1\n    port: %s\n    udp: true\n" "$NODE" "$(socks_port)"; }
+oc_plain_name() { printf "      - '%s'\n" "$NODE"; }
+
+oc_domains() { ! _dom=$(conf_domain) || printf "    - '%s'\n" "$_dom"; }
 
 oc_attach() {  # 策略组
     _g="$1"; _last=yes
@@ -433,9 +515,10 @@ oc_attach() {  # 策略组
         printf '%s\n# group=%s\n# 新增本机节点并放到策略组最后，不改变任何组当前的选择\n' "$MARK" "$_g"
         if [ "$_last" = yes ]; then oc_write_last "$_g"; else oc_write_plain "$_g"; fi
         # 服务器是域名时排除 fake-ip，否则 yamabiko 会解析到假地址
-        if _dom=$(conf_domain); then
+        _doms=$(each_node oc_domains | sort -u)
+        if [ -n "$_doms" ]; then
             [ "$_last" = no ] || printf '[YAML]\n'
-            printf 'dns:\n  fake-ip-filter+:\n    - %s\n' "'$_dom'"
+            printf 'dns:\n  fake-ip-filter+:\n%s\n' "$_doms"
         fi
     } >"$OC_MOD.new" && chmod 644 "$OC_MOD.new" && mv -f "$OC_MOD.new" "$OC_MOD" || return 1
     _s="openclash.$OC_MOD_NAME"
@@ -443,8 +526,8 @@ oc_attach() {  # 策略组
     uci set "$_s=config_overwrite" && uci set "$_s.name=$OC_MOD_NAME" && uci set "$_s.type=file" &&
         uci set "$_s.enable=1" && uci set "$_s.order=90" && uci add_list "$_s.config=all" &&
         uci commit openclash || { err "写入 OpenClash 设置失败"; return 1; }
-    if [ -n "$_g" ]; then ok "已接入 OpenClash：节点「$NODE」加入策略组「$_g」"
-    else ok "已接入 OpenClash：节点「$NODE」加入所有手动选择（select）策略组"; fi
+    if [ -n "$_g" ]; then ok "已接入 OpenClash：节点$(each_node quoted_name)加入策略组「$_g」"
+    else ok "已接入 OpenClash：节点$(each_node quoted_name)加入所有手动选择（select）策略组"; fi
     [ "$_last" = yes ] || warn "OpenClash 内核缺失或版本较旧，节点可能排在订阅节点前面。更新内核后重新执行 $NAME openclash"
 }
 
@@ -463,8 +546,11 @@ do_openclash() {  # [策略组名]，不填则加入所有 select 组
     oc_restart
 }
 
-do_rename() {  # [新名称]
+do_rename() {  # [编号] [新名称]
     need_installed || return 1
+    _want_n=""
+    if [ -n "${1:-}" ] && nodes | grep -Fxq -- "$1"; then _want_n="$1"; shift; fi
+    pick_node "修改哪个节点" "$_want_n" || return 1
     if [ -n "${1:-}" ]; then parse_name "$1" || return 1; else ask_name; fi
     _old="$NODE"; NODE="$N_NAME"
     write_settings "$(socks_port)" "$NODE" || return 1
@@ -478,9 +564,9 @@ do_rename() {  # [新名称]
 
 oc_restart() {
     if ask_yes "现在重启 OpenClash 使其生效? 全屋网络会中断约半分钟"; then
-        "$OC_INIT" restart >/dev/null 2>&1 && ok "OpenClash 已重启，请在面板里选择节点「$NODE」"
+        "$OC_INIT" restart >/dev/null 2>&1 && ok "OpenClash 已重启，请在面板里选择节点"
     else
-        info "稍后在 OpenClash 页面点「应用配置」或重启即可生效，然后在面板里选择节点「$NODE」"
+        info "稍后在 OpenClash 页面点「应用配置」或重启即可生效，然后在面板里选择节点"
     fi
 }
 
@@ -490,79 +576,136 @@ do_openclash_off() {
     oc_attached || { info "未接入 OpenClash"; return 0; }
     rm -f "$OC_MOD"
     if has uci; then uci -q delete "openclash.$OC_MOD_NAME" && uci commit openclash; fi
-    ok "已从 OpenClash 移除节点「$NODE」"
+    ok "已从 OpenClash 移除节点$(each_node quoted_name)"
     [ "${1:-}" = quiet ] || oc_restart
 }
 
 #── 安装 / 更新 / 卸载 ───────────────────────────────────────────────────────
-rollback_install() {  # 备份目录 是否为重装
+rollback_install() {  # 备份目录 fresh|replace|add
     [ ! -x "$INIT" ] || "$INIT" stop >/dev/null 2>&1
-    if [ "$2" = yes ]; then
-        cp -p "$1/old/yamabiko" "$BIN"; cp -p "$1/old/yamabiko.toml" "$CONF"
-        cp -p "$1/old/settings" "$SETTINGS"; cp -p "$1/old/init" "$INIT"
-        "$INIT" start >/dev/null 2>&1
-        warn "已恢复原来的程序和配置"
-    else
-        [ ! -x "$INIT" ] || "$INIT" disable 2>/dev/null
-        cron_set off
-        rm -rf "$LIB" "$ETC"; rm -f "$INIT" "$LINK"
-    fi
+    case "$2" in
+        replace)
+            cp -p "$1/old/yamabiko" "$BIN"; cp -p "$1/old/yamabiko.toml" "$CONF"
+            cp -p "$1/old/settings" "$SETTINGS"; cp -p "$1/old/init" "$INIT"
+            "$INIT" start >/dev/null 2>&1
+            warn "已恢复原来的程序和配置" ;;
+        add)
+            [ "$N" = 1 ] || rm -rf "${ETC:?}/nodes/${N:?}"
+            cp -p "$1/old/init" "$INIT"; "$INIT" start >/dev/null 2>&1
+            any_listen
+            warn "没有添加，原有节点不受影响" ;;
+        *)
+            [ ! -x "$INIT" ] || "$INIT" disable 2>/dev/null
+            cron_set off
+            rm -rf "$LIB" "$ETC"; rm -f "$INIT" "$LINK" ;;
+    esac
 }
+
+free_node() {  # 第一个空编号
+    _x=1
+    while [ "$_x" -le "$MAX_NODES" ]; do
+        [ -f "$(node_dir "$_x")/yamabiko.toml" ] || { printf '%s\n' "$_x"; return 0; }
+        _x=$((_x + 1))
+    done
+    err "最多 $MAX_NODES 个节点"; return 1
+}
+
+port_taken() {  # 端口。被其他节点登记或已被监听
+    (_self=$N; for _e in $(nodes); do use_node "$_e"; [ "$N" = "$_self" ] || socks_port; done) | grep -Fxq "$1" || listening "$1"
+}
+
+node_of_server() {  # 服务器 -> 编号
+    for _e in $(nodes); do
+        ( use_node "$_e"; [ "$(conf_server)" = "$1" ] ) && { printf '%s\n' "$_e"; return 0; }
+    done
+    return 1
+}
+
+# 已安装时决定是更新、添加还是替换。结果在 MODE 和当前节点
+choose_mode() {
+    if _e=$(node_of_server "$C_SERVER"); then
+        use_node "$_e"; MODE=replace
+        ask_yes "这台 VPS 已经是节点「$NODE」，用新的接入码更新它?" || return 1
+        return 0
+    fi
+    info "路由器上已有 $(node_count) 个节点："
+    each_node node_line
+    printf '  1 添加为新节点（默认）  2 替换现有节点  0 取消: ' >&2
+    read -r _k || _k=0
+    case "${_k:-1}" in
+        1) MODE=add; _e=$(free_node) || return 1; use_node "$_e" ;;
+        2) MODE=replace; pick_node "替换哪个节点" || return 1 ;;
+        *) info "已取消"; return 1 ;;
+    esac
+}
+
+same_generation() { is_rel "$1" && is_rel "$2" && [ $(( ${1%.*} / 10 )) = $(( ${2%.*} / 10 )) ]; }   # 312.25 与 314.02 同代
 
 do_install() {
     need_root
-    _code="${1:-}"; _re=no
+    _code="${1:-}"; MODE=fresh; use_node 1
     arch_info || return 1
     [ -f "$R/etc/rc.common" ] && [ -d "$R/etc/init.d" ] || { err "本脚本只适用于 OpenWrt / ImmortalWrt（procd）"; return 1; }
     case "$0" in *tsubasa-openwrt.sh|*.sh) [ -f "$0" ] ;; *) false ;; esac || [ -f "$SELF" ] || {
         err "请先把脚本保存成文件再运行，不要用管道方式执行"; return 1; }
     if [ -e "$INIT" ] && ! grep -Fxq "$MARK" "$INIT"; then err "$INIT 不是本脚本创建的，拒绝覆盖"; return 1; fi
-    if installed; then
-        _re=yes
-        ask_yes "已安装过，用新的接入码覆盖?" || return 0
-    fi
     if [ -z "$_code" ]; then
         info "在 VPS 上执行 mb --tsubasa router 获取接入码"
         printf '  粘贴接入码: ' >&2; read -r _code || return 1
     fi
     parse_code "$_code" || return 1
-    printf '  本机 SOCKS5 端口 [%s]: ' "$(socks_port)" >&2; read -r _p || _p=""
-    _p="${_p:-$(socks_port)}"
+    if installed; then choose_mode || return 0; fi
+
+    _cur=""; [ "$MODE" = fresh ] || _cur=$(bin_version)
+    _dp=$(socks_port)
+    if [ "$MODE" = add ]; then while port_taken "$_dp"; do _dp=$((_dp + 1)); done; fi
+    printf '  本机 SOCKS5 端口 [%s]: ' "$_dp" >&2; read -r _p || _p=""
+    _p="${_p:-$_dp}"
     is_port "$_p" && [ "$_p" -ge 1024 ] || { err "端口应在 1024–65535 之间"; return 1; }
-    if listening "$_p" && { [ "$_re" = no ] || [ "$_p" != "$(socks_port)" ]; }; then err "端口 $_p 已被占用"; return 1; fi
+    if { [ "$MODE" != replace ] || [ "$_p" != "$(socks_port)" ]; } && port_taken "$_p"; then err "端口 $_p 已被占用"; return 1; fi
     ask_name
-    room_for 18000 || return 1
 
     _t=$(mktemp -d "$R/tmp/$NAME.XXXXXX") || return 1
     # shellcheck disable=SC2064  # 立即展开临时目录
     trap "rm -rf '$_t'" EXIT INT TERM
-    fetch_bin "$_t" "$C_VER" || return 1
-    if [ "$_re" = yes ]; then
-        mkdir "$_t/old" && cp -p "$BIN" "$_t/old/yamabiko" && cp -p "$CONF" "$_t/old/yamabiko.toml" &&
-            cp -p "$SETTINGS" "$_t/old/settings" && cp -p "$INIT" "$_t/old/init" || return 1
+    # 程序由所有节点共用。已有程序时，只在唯一的节点被替换、且版本与服务端不同时才更换
+    if [ "$MODE" = fresh ] || { [ "$MODE" = replace ] && [ "$(node_count)" = 1 ] && [ "$_cur" != "$C_VER" ]; }; then
+        room_for 18000 && fetch_bin "$_t" "$C_VER" || return 1
+    else
+        cp "$BIN" "$_t/yamabiko" || return 1
+        same_generation "$_cur" "$C_VER" ||
+            warn "路由器上是 $_cur，这台 VPS 是 $C_VER，协议可能不同。所有节点共用一个程序，各台 VPS 需要是同一代版本"
+    fi
+    if [ "$MODE" != fresh ]; then
+        mkdir "$_t/old" && cp -p "$INIT" "$_t/old/init" || return 1
+        if [ "$MODE" = replace ]; then
+            cp -p "$BIN" "$_t/old/yamabiko" && cp -p "$CONF" "$_t/old/yamabiko.toml" &&
+                cp -p "$SETTINGS" "$_t/old/settings" || return 1
+        fi
+        [ "$(node_count)" = 1 ] && [ "$MODE" = replace ] || info "服务即将重启，现有节点会断开几秒"
         "$INIT" stop >/dev/null 2>&1
     fi
 
-    mkdir -p "$LIB" "$ETC" "$R/usr/bin" || return 1
+    mkdir -p "$LIB" "$ETC" "$R/usr/bin" "${CONF%/*}" || return 1
     # 经 /usr/bin 下的链接运行时 $0 就是已安装的脚本，内容相同则不复制
     cmp -s "$0" "$SELF" || cp "$0" "$SELF" || return 1
     chmod 755 "$SELF"
     NODE="$N_NAME"
-    write_settings "$_p" "$NODE" || return 1
-    (umask 077; write_conf "$_t/conf" "$_p") || return 1
     # 密钥只有 root 和服务所在的组可读
-    if ! { cp "$_t/yamabiko" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN" &&
+    if ! { write_settings "$_p" "$NODE" && (umask 077; write_conf "$_t/conf" "$_p") &&
+           { cmp -s "$_t/yamabiko" "$BIN" || { cp "$_t/yamabiko" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN"; }; } &&
            cp "$_t/conf" "$CONF" && chown root:nogroup "$ETC" "$CONF" && chmod 750 "$ETC" && chmod 640 "$CONF" &&
+           { [ "$N" = 1 ] || { chown root:nogroup "$ETC/nodes" "${CONF%/*}" && chmod 750 "$ETC/nodes" "${CONF%/*}"; }; } &&
            write_init "$INIT" && ln -sf "$SELF" "$LINK"; }; then
-        err "写入文件失败，正在回退"; rollback_install "$_t" "$_re"; return 1
+        err "写入文件失败，正在回退"; rollback_install "$_t" "$MODE"; return 1
     fi
     rm -f "$STATE" "$ETC/stopped"
     "$INIT" enable; "$INIT" start
     if ! wait_listen; then
-        err "yamabiko 没有正常启动，正在回退"; do_logs >&2; rollback_install "$_t" "$_re"; return 1
+        err "连不上这台 VPS，正在回退。请检查 VPS 的 UDP 端口是否放行、接入码是否已失效"; do_logs >&2; rollback_install "$_t" "$MODE"; return 1
     fi
     cron_set on
-    ok "yamabiko $C_VER 已运行（与服务端同版本）：127.0.0.1:$_p → $C_SERVER，开机自启，看门狗每 2 分钟检查一次"
+    ok "节点「$NODE」已运行（yamabiko $(bin_version)）：127.0.0.1:$_p → $C_SERVER，开机自启，看门狗每 2 分钟检查一次"
 
     if probe_wait 25; then
         ok "隧道已连通"
@@ -574,14 +717,36 @@ do_install() {
         info "修好后执行 $NAME test 复查。看门狗会自动重试，无需重装"
     fi
     if oc_attached; then
-        # 端口或服务器可能变了，按新值重写模块，保留原来选择的策略组
+        # 节点、端口或服务器可能变了，按新值重写模块，保留原来选择的策略组
         do_openclash "$(oc_group)"
     elif oc_has_modules; then
         ask_yes "把节点「$NODE」接入 OpenClash，放在所有手动选择（select）策略组的最后?" && do_openclash ""
     else
         print_manual_node
     fi
-    info "以后用 $NAME 命令管理（status / test / logs / rename / update / uninstall）"
+    info "以后用 $NAME 命令管理（status / test / logs / rename / del / update / uninstall）。添加另一台 VPS：$NAME install"
+}
+
+do_del() {  # [编号]
+    need_installed || return 1
+    if [ "$(node_count)" = 1 ]; then info "只有一个节点。全部移除请用 $NAME uninstall，换 VPS 请用 $NAME install"; return 1; fi
+    pick_node "删除哪个节点" "${1:-}" || return 1
+    ask_yes "删除节点「$NODE」（$(conf_server)）及其密钥? 其他节点会断开几秒" || return 0
+    _gone="$NODE"
+    [ -f "$ETC/stopped" ] || "$INIT" stop >/dev/null 2>&1
+    rm -f "$CONF" "$SETTINGS" "$STATE"
+    if [ "$N" = 1 ]; then
+        # 节点 1 的位置要一直有文件，由编号最小的节点补上
+        _e=$(nodes | head -n 1); _nd=$(node_dir "$_e")
+        mv -f "$_nd/settings" "$ETC/settings" && mv -f "$_nd/yamabiko.toml" "$ETC/yamabiko.toml" || return 1
+        rm -f "$R/tmp/$NAME.state.$_e"; rmdir "$_nd" 2>/dev/null
+    else
+        rmdir "${CONF%/*}" 2>/dev/null
+    fi
+    use_node 1
+    [ -f "$ETC/stopped" ] || { "$INIT" start; any_listen || warn "剩下的节点没有就绪，请查看 $NAME status"; }
+    ok "已删除节点「$_gone」。VPS 上对应的客户端可用 mb --tsubasa client-del <名称> 移除"
+    ! oc_attached || do_openclash "$(oc_group)"
 }
 
 # 从新下载的脚本执行时，顺便更新已安装的脚本
@@ -589,6 +754,9 @@ sync_self() {
     case "$0" in *tsubasa-openwrt.sh) ;; *) return 0 ;; esac
     [ ! -f "$0" ] || ! installed || cmp -s "$0" "$SELF" || { cp "$0" "$SELF" && chmod 755 "$SELF"; }
 }
+
+probe_id() { ! probe || printf '%s\n' "$N"; }
+clear_state() { rm -f "$STATE"; }
 
 do_update() {  # [版本]，默认最新版
     need_root; need_installed && need_curl || return 1
@@ -608,50 +776,56 @@ do_update() {  # [版本]，默认最新版
     trap "rm -rf '$_t'" EXIT INT TERM
     fetch_bin "$_t" "$_want" || { info "现有服务未改动"; return 1; }
     # 更新前本来就不通，则更新后不通不算新版本的问题
-    _was=no; probe && _was=yes
+    _was=no; _up=$(each_node probe_id)
+    [ -z "$_up" ] || _was=yes
     if [ "$(bin_wire)" != "$(bin_wire "$_t/yamabiko")" ] && [ "$_was" = yes ]; then
-        err "$_want 换了新协议，而现在的隧道是通的，说明 VPS 仍是旧协议。现在更新会断线，已取消"
-        info "请先在 VPS 上执行 mb --tsubasa upgrade（隧道会断开），再回来执行本命令"
+        err "$_want 换了新协议，而现在有节点是通的，说明对应的 VPS 仍是旧协议。现在更新会断线，已取消"
+        info "请先在所有 VPS 上执行 mb --tsubasa upgrade（隧道会断开），再回来执行本命令"
         return 1
     fi
     cp -p "$BIN" "$_t/prev" && cp "$_t/yamabiko" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN" || return 1
     "$INIT" restart
-    if wait_listen && { [ "$_was" = no ] || probe_wait 25; }; then
-        rm -f "$STATE"
+    # 更新前能用的节点，更新后必须仍然能用。本来就连不上的 VPS 不影响更新（连不上时 yamabiko 不监听端口）
+    if [ "$_was" = no ] && any_listen ||
+        { [ "$_was" = yes ] && ( for _e in $_up; do use_node "$_e"; wait_listen && probe_wait 25 || exit 1; done ); }; then
+        each_node clear_state
         ok "yamabiko $_cur → $_want"
         if [ "$_was" = no ]; then
-            if probe_wait 25; then ok "隧道已恢复连通"
+            if each_node probe_wait 25; then ok "隧道已恢复连通"
             else warn "更新后仍不通。请确认 VPS 上的 Tsubasa 也是同一代版本（mb --tsubasa status）"; fi
         fi
         return 0
     fi
     err "新版本未通过检查，换回 $_cur"
     cp "$_t/prev" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN" && "$INIT" restart
+    any_listen
     return 1
 }
 
 do_uninstall() {
     need_root
     installed || [ -d "$LIB" ] || { info "尚未安装"; return 0; }
-    ask_yes "卸载 yamabiko、配置（含密钥）和看门狗?" || return 0
+    ask_yes "卸载 yamabiko、全部 $(node_count) 个节点的配置（含密钥）和看门狗?" || return 0
     _oc=no; oc_attached && _oc=yes
     do_openclash_off quiet
     if [ -f "$INIT" ] && grep -Fxq "$MARK" "$INIT"; then
         "$INIT" stop >/dev/null 2>&1; "$INIT" disable 2>/dev/null; rm -f "$INIT"
     fi
     cron_set off
-    rm -rf "$LIB" "$ETC"; rm -f "$LINK" "$STATE"
+    each_node clear_state
+    rm -rf "$LIB" "$ETC"; rm -f "$LINK"
     ok "已卸载。VPS 上对应的客户端可用 mb --tsubasa client-del <名称> 移除"
     [ "$_oc" = no ] || oc_restart
 }
 
-do_test() {
-    need_installed || return 1
+do_test() { need_installed && each_node test_node; }
+
+test_node() {
     if probe; then
         _ip=$(curl -s -m 8 --socks5-hostname "127.0.0.1:$(socks_port)" https://api.ipify.org 2>/dev/null)
-        ok "隧道正常${_ip:+，出口 IP $_ip}"; return 0
+        ok "「$NODE」隧道正常${_ip:+，出口 IP $_ip}"; return 0
     fi
-    err "经 127.0.0.1:$(socks_port) 无法访问外网"
+    err "「$NODE」经 127.0.0.1:$(socks_port) 无法访问外网"
     listening "$(socks_port)" || info "SOCKS5 端口没有监听，执行 $NAME restart 后再试"
     info "如果 VPS 刚升级过 Tsubasa，可能换了新协议，执行 $NAME update 试试"
     if _dom=$(conf_domain) && domain_is_fake "$_dom"; then
@@ -662,13 +836,11 @@ do_test() {
 
 do_status() {
     need_installed || return 1
-    info "yamabiko $(bin_version)（协议版本 $(bin_wire)），SOCKS5 127.0.0.1:$(socks_port)，服务器 $(conf_server)"
-    if [ -f "$ETC/stopped" ]; then warn "已手动停止"
-    elif listening "$(socks_port)"; then ok "进程正在运行"
-    else err "进程没有运行"; fi
-    [ -f "$ETC/stopped" ] || do_test
+    info "yamabiko $(bin_version)（协议版本 $(bin_wire)），共 $(node_count) 个节点"
+    each_node node_line
+    if [ -f "$ETC/stopped" ]; then warn "已手动停止"; else do_test; fi
     if grep -q "$CRON_TAG\$" "$CRON" 2>/dev/null; then ok "看门狗已开启"; else warn "看门狗未开启"; fi
-    if oc_attached; then ok "已接入 OpenClash，节点名称「$NODE」"; else info "未接入 OpenClash"; fi
+    if oc_attached; then ok "已接入 OpenClash"; else info "未接入 OpenClash"; fi
     return 0
 }
 
@@ -679,19 +851,23 @@ do_service() {
     case "$1" in
         stop) : >"$ETC/stopped"; "$INIT" stop; "$INIT" disable 2>/dev/null; ok "已停止，重启路由器后也不会自动运行。恢复请用 start" ;;
         start|restart)
-            rm -f "$ETC/stopped" "$STATE"; "$INIT" enable; "$INIT" "$1"
-            if wait_listen; then ok "已启动"; else err "启动失败，请查看日志"; return 1; fi ;;
+            rm -f "$ETC/stopped"; each_node clear_state; "$INIT" enable; "$INIT" "$1"
+            any_listen || { err "启动失败，请查看日志"; return 1; }
+            sleep 2; _down=$(each_node down_nodes)
+            if [ -z "$_down" ]; then ok "已启动"; else warn "已启动，但节点$_down没有就绪，可能是 VPS 连不上。稍后用 $NAME status 查看"; fi ;;
     esac
 }
 
 usage() {
     cat >&2 <<EOF
 用法: $NAME <命令>
-  install [接入码]     安装，或用新接入码覆盖（接入码在 VPS 上用 mb --tsubasa router 获取）
+  install [接入码]     安装。已安装时添加另一台 VPS，或更换现有节点的接入码
+                       （接入码在 VPS 上用 mb --tsubasa router 获取，每台 VPS 各取一个）
+  del [编号]           删除一个节点
   update [版本]        更新 yamabiko，默认最新版，失败自动换回；VPS 仍是旧协议时会拦住
   openclash [策略组]   接入 OpenClash；不写策略组则加入所有手动选择组，放在组内最后
   openclash-off        从 OpenClash 移除
-  rename [名称]        修改节点名称，可带国旗（:us: 会换成 🇺🇸）
+  rename [编号] [名称] 修改节点名称，可带国旗（:us: 会换成 🇺🇸）
   status | test | logs | start | stop | restart | uninstall
 下载慢时: TR_MIRROR=<GitHub 加速前缀> 或 TR_FILE=<本地压缩包>，都会核对 SHA-256
 EOF
@@ -699,9 +875,10 @@ EOF
 
 menu() {
     while :; do
+        use_node 1
         printf '\n  Tsubasa 路由器客户端（yamabiko → OpenClash）\n' >&2
-        printf '   1 安装 / 更换接入码\n   2 状态\n   3 接入 OpenClash\n   4 从 OpenClash 移除\n   5 更新 yamabiko\n' >&2
-        printf '   6 重启\n   7 停止\n   8 日志\n   9 卸载\n  10 修改节点名称\n   0 退出\n  请选择: ' >&2
+        printf '   1 安装 / 添加节点 / 更换接入码\n   2 状态\n   3 接入 OpenClash\n   4 从 OpenClash 移除\n   5 更新 yamabiko\n' >&2
+        printf '   6 重启\n   7 停止\n   8 日志\n   9 卸载\n  10 修改节点名称\n  11 删除节点\n   0 退出\n  请选择: ' >&2
         read -r _m || return 0
         case "$_m" in
             1) ( do_install "" ) ;;
@@ -713,7 +890,8 @@ menu() {
             7) do_service stop ;;
             8) do_logs ;;
             9) do_uninstall ;;
-            10) do_rename "" ;;
+            10) do_rename ;;
+            11) do_del "" ;;
             0) return 0 ;;
             *) err "无效选择" ;;
         esac
@@ -726,7 +904,8 @@ case "${1:-menu}" in
     install) do_install "${2:-}" ;;
     update) do_update "${2:-}" ;;
     openclash) need_root; sync_self; do_openclash "${2:-}" ;;
-    rename) need_root; sync_self; do_rename "${2:-}" ;;
+    rename) need_root; sync_self; shift; do_rename "$@" ;;
+    del) need_root; sync_self; do_del "${2:-}" ;;
     openclash-off) need_root; do_openclash_off ;;
     status) do_status ;;
     test) do_test ;;

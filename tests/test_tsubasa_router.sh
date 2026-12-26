@@ -75,7 +75,7 @@ printf 'probe=http://example.org/x\n' >>"$SETTINGS"
 do_rename ":us: 美国 [1.5x]" </dev/null 2>/dev/null || die "rename"
 [ "$(sed -n 's/^name=//p' "$SETTINGS")" = "🇺🇸 美国 [1.5x]" ] || die "flag shorthand"
 [ "$(socks_port)" = 17891 ] && [ "$(setting probe)" = http://example.org/x ] || die "rename lost other settings"
-grep -q "'name' => '🇺🇸 美国 \[1.5x\]'" "$OC_MOD" && grep -q "|^🇺🇸 美国 .1.5x.\\$'" "$OC_MOD" || die "renamed node in module"
+grep -q "'name' => '🇺🇸 美国 \[1.5x\]'" "$OC_MOD" && grep -q "|^(?:🇺🇸 美国 .1.5x.)\\$'" "$OC_MOD" || die "renamed node in module"
 for bad in "it's" 'a"b' 'a\b' 'a$b' 'a`b' direct "$(printf '\360\237\207')" "$(printf 'x\277')" "$(printf 'a\033[Db')" "$(printf '%081d' 1)"; do
     do_rename "$bad" </dev/null 2>/dev/null && die "bad name accepted: $bad"
 done
@@ -87,7 +87,47 @@ rm "$OC_MOD"; mv "$INIT" "$INIT.keep"; mkdir -p "$TR_TEST_ROOT/etc"; : >"$TR_TES
   probe_wait() { return 0; }; fetch_bin() { cp "$BIN" "$1/yamabiko"; }; write_init() { cp "$INIT.keep" "$1"; }
   printf '%s\n\n香港\360\237\n:hk: 香港\ny\nn\n' "$code" | do_install "" >/dev/null 2>&1 ) || die "install"
 [ "$(sed -n 's/^name=//p' "$SETTINGS")" = "🇭🇰 香港" ] && grep -q "'name' => '🇭🇰 香港'" "$OC_MOD" || die "name chosen during install"
-write_conf "$CONF" 17891; rm "$INIT.keep"
+write_conf "$CONF" 17891
+
+# 多节点：同一条 install 命令添加第二台 VPS，不动第一个节点
+stubs() { need_root() { :; }; arch_info() { :; }; room_for() { :; }; chown() { :; }; cron_set() { :; }; wait_listen() { return 0; }; listening() { return 1; }
+  probe_wait() { return 0; }; fetch_bin() { echo fetched >"$TR_TEST_ROOT/fetched"; cp "$BIN" "$1/yamabiko"; }; write_init() { cp "$INIT.keep" "$1"; }; }
+code2=$(echo "$code" | sed 's/\[2001:db8::1\]:15300/jp.example.org:24836/;s/10.233.53.3/10.44.1.3/')
+rm -f "$TR_TEST_ROOT/fetched"; before=$(cat "$CONF")
+( stubs; printf '%s\n1\n\n🇭🇰 香港\n:jp: 日本\nn\n' "$code2" | do_install "" >"$TR_TEST_ROOT/log" 2>&1 ) || { cat "$TR_TEST_ROOT/log" >&2; die "add node"; }
+grep -q '已有节点叫' "$TR_TEST_ROOT/log" || die "duplicate name accepted"
+[ "$(nodes | tr '\n' ' ')" = "1 2 " ] && [ "$(cat "$CONF")" = "$before" ] || die "first node changed"
+[ ! -f "$TR_TEST_ROOT/fetched" ] || die "shared program downloaded again"
+C2="$ETC/nodes/2/yamabiko.toml"
+grep -qx 'socks-listen = "127.0.0.1:17892"' "$C2" && grep -q 'jp.example.org:24836' "$C2" || die "second node config"
+[ "$(stat -c %a "$C2")" = 640 ] || die "key file mode"
+[ "$(grep -o "'name' => '[^']*'" "$OC_MOD" | tr '\n' ' ')" = "'name' => '🇭🇰 香港' 'name' => '🇯🇵 日本' " ] || die "both nodes, in order"
+grep -q "|^(?:🇭🇰 香港|🇯🇵 日本)\\$'" "$OC_MOD" && grep -qx "    - 'jp.example.org'" "$OC_MOD" || die "filter and fake-ip for both"
+
+# 同一台 VPS 的新接入码只更新对应节点
+code3=$(echo "$code2" | sed 's/cccc,/cccd,/')
+( stubs; printf '%s\ny\n\n\nn\n' "$code3" | do_install "" >/dev/null 2>&1 ) || die "update node"
+[ "$(node_count)" = 2 ] && grep -q 'cccd"' "$C2" && [ "$(cat "$CONF")" = "$before" ] || die "wrong node updated"
+[ "$(sed -n 's/^name=//p' "$ETC/nodes/2/settings")" = "🇯🇵 日本" ] || die "name lost on update"
+
+# 添加失败要回到原状
+( stubs; wait_listen() { return 1; }; do_logs() { :; }; printf '%s\n1\n\n第三\n' "$(echo "$code" | sed 's/2001:db8::1/2001:db8::9/')" | do_install "" >/dev/null 2>&1 ) && die "failed add reported success"
+[ "$(node_count)" = 2 ] && [ ! -e "$ETC/nodes/3" ] || die "failed add left files"
+
+# 按编号改名；看门狗只重启不通的节点
+do_rename 2 "东京" </dev/null 2>/dev/null; [ "$(sed -n 's/^name=//p' "$ETC/nodes/2/settings")" = 东京 ] || die "rename by number"
+use_node 1
+[ "$(sed -n 's/^name=//p' "$SETTINGS")" = "🇭🇰 香港" ] || die "rename touched the other node"
+( probe() { [ "$N" = 1 ]; }; restart_node() { echo "$N" >>"$TR_TEST_ROOT/one"; }; i=0; while [ $i -lt 3 ]; do do_watchdog; i=$((i + 1)); done )
+[ "$(cat "$TR_TEST_ROOT/one")" = 2 ] && [ ! -f "$STATE" ] || die "watchdog must restart only the broken node"
+
+# 删除节点 1 后由节点 2 补位，端口和名称不变
+( stubs; do_del 1 </dev/null >/dev/null 2>&1 ); [ "$(node_count)" = 2 ] || die "deleted without confirmation"
+( stubs; printf 'y\nn\n' | do_del 1 >/dev/null 2>&1 ) || die "delete"
+use_node 1; [ "$(nodes)" = 1 ] && [ "$NODE" = 东京 ] && [ "$(socks_port)" = 17892 ] && grep -q jp.example.org "$CONF" || die "promotion"
+grep -q 香港 "$OC_MOD" && die "deleted node still in OpenClash"
+( stubs; do_del 1 </dev/null >/dev/null 2>&1 ) && die "last node deleted"
+rm "$INIT.keep"; rm -f "$STATE" "$STATE.2"; write_settings 17891 Tsubasa
 echo mine >"$OC_MOD"; do_openclash "" </dev/null 2>/dev/null && die "foreign module overwritten"
 [ "$(cat "$OC_MOD")" = mine ] || die "foreign module changed"
 probe() { return 1; }
@@ -97,5 +137,5 @@ i=0; while [ $i -lt 21 ]; do do_watchdog; i=$((i + 1)); done
 rm "$ETC/stopped"; probe() { return 0; }; do_watchdog; [ ! -f "$STATE" ] || die "state kept after recovery"
 IN
 PATH="$R/stub:$PATH" sh "$TEST_ROOT/router_test.sh" "$R" "$code" "$ROUTER" || exit 1
-pass "router script parses codes strictly, names the node, writes the OpenClash module safely, and backs off restarts"
+pass "router script parses codes strictly, names the node, writes the OpenClash module safely, manages several VPS, and backs off restarts"
 echo "all router client tests passed"

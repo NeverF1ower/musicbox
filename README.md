@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.7`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.8`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -398,6 +398,20 @@ LAN 设备 ──> OpenClash ──socks5 127.0.0.1:17891──> yamabiko ══
 
 接入码含密钥，一个接入码只给一台设备使用。同一密钥在两台设备上同时运行会互相顶替。
 
+**添加多台 VPS**
+
+每台 VPS 对应一个节点，最多 8 个。在另一台 VPS 上执行 `mb --tsubasa router` 取得它自己的接入码，再到路由器上执行：
+
+```bash
+tsubasa-router install
+```
+
+粘贴接入码后选「添加为新节点」，端口直接回车，填一个不同的名称。已有节点和它们的密钥不变，添加时会断开几秒。粘贴的是已有 VPS 的新接入码时，脚本会认出来并询问是否更新那个节点。
+
+- 每个节点是一个独立进程，看门狗只重启不通的那个。一台 VPS 断线不影响其他节点。
+- 所有节点共用一个 Yamabiko 程序，因此各台 VPS 的 Tsubasa 需要是同一代版本（如都是 310–319）。
+- 每个节点会多占一份内存，小内存路由器请按需添加。
+
 **路由器上的命令**
 
 | 命令 | 功能 |
@@ -405,7 +419,9 @@ LAN 设备 ──> OpenClash ──socks5 127.0.0.1:17891──> yamabiko ══
 | `tsubasa-router` | 打开菜单 |
 | `tsubasa-router status` / `test` / `logs` | 查看状态、测试隧道、查看日志 |
 | `tsubasa-router openclash [策略组]` | 接入 OpenClash。不写策略组时加入所有手动选择（select）组 |
-| `tsubasa-router rename [名称]` | 修改节点名称。改名后，正在使用它的策略组需要重新选择 |
+| `tsubasa-router install` | 添加另一台 VPS，或更换现有节点的接入码 |
+| `tsubasa-router del [编号]` | 删除一个节点，编号见 `status` |
+| `tsubasa-router rename [编号] [名称]` | 修改节点名称。改名后，正在使用它的策略组需要重新选择 |
 | `tsubasa-router openclash-off` | 从 OpenClash 移除 |
 | `tsubasa-router stop` / `start` / `restart` | 停止后看门狗不会再拉起，重启路由器也不会自动运行 |
 | `tsubasa-router update [版本]` | 更新 Yamabiko，默认最新版，检查不通过时换回旧程序。更新脚本本身：重新下载后执行 `sh /tmp/tsubasa-openwrt.sh update` |
@@ -645,6 +661,12 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.8
+
+- 路由器客户端可同时接入多台 VPS，每台一个节点，各自命名，见 [添加多台 VPS](#openwrt-路由器接入-openclash)。
+- 已安装的路由器：重新下载脚本后执行 `sh /tmp/tsubasa-openwrt.sh install` 添加，原有节点不变。
+- 连不上 VPS 时给出明确提示。某台 VPS 断线不再妨碍更新和启动其他节点。
 
 ### v0.3.7
 

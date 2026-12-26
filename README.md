@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.5`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.6`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -224,7 +224,7 @@ vless
 
 旧版 Surge 遇到无法识别的 `vless` 代理行会拒绝加载整份配置，所以 VLESS 节点单独放在 `/surge-vless`。从旧版本升级后，脚本在下一次刷新订阅时会自动生成 `surge-vless.conf`，并为已启用的 Nginx 订阅服务补上对应路由。
 
-Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-订阅与-clash)。本机入口由你手动启用，原生节点密钥只保存在专用文件中。
+Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash、Surge](#yamabiko-订阅与-clashsurge)。本机入口由你手动启用，原生节点密钥只保存在专用文件中。
 
 ### 分流与中转
 
@@ -275,18 +275,19 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 
 请核对商家映射、安全组和主机防火墙。只有 TCP 映射时，这两种模式均不可用。网关会创建 `mbts0`、开启 IPv4 转发并添加 NAT 规则，正常停止时上游程序会撤回相应变更。两端都应避免隧道网段与现有 VPN、Docker 或局域网冲突。
 
-#### Yamabiko 订阅与 Clash
+#### Yamabiko 订阅与 Clash、Surge
 
 仅适用于 **Yamabiko 网关**。单端口 UDP 转发模式请继续使用 `client.txt`。v0.2.2 安装的网关可直接升级脚本，无需重装服务或更换密钥。
 
-在 VPS 上执行 `mb --tsubasa sub`，或从主菜单进入 `18 → 10`。脚本读取安装时填写的公网地址和外部 UDP 端口，保留内网段和 FEC 设置。只想导出 Yamabiko 文件时，执行 `mb --tsubasa export` 即可。
+在 VPS 上执行 `mb --tsubasa sub`，或从主菜单进入 `18 → 10`，即可加入 Clash 和 Surge 订阅。新装网关时也会询问。脚本读取安装时填写的公网地址和外部 UDP 端口，保留内网段和 FEC 设置。只想导出 Yamabiko 文件时，执行 `mb --tsubasa export` 即可。
 
 | 文件 | 使用方法 |
 | --- | --- |
 | `/etc/vless-reality/subscription/<UUID>/clash.yaml` | 原 Clash 配置。启用后，`Proxy` 组新增 `Tsubasa-Yamabiko-17891`，原 `/clash` 链接不变。 |
+| `/etc/vless-reality/subscription/<UUID>/surge.conf`、`surge-vless.conf` | 两份 Surge 配置，同样新增 `Tsubasa-Yamabiko-17891`，原 `/surge`、`/surge-vless` 链接不变。 |
 | `/opt/musicbox-tsubasa/yamabiko.txt` | Yamabiko 原生订阅，一行一个 `tsubasa://` 链接，包含密钥。 |
 | `/opt/musicbox-tsubasa/yamabiko-nodes.toml` | 原生模式的完整启动配置，含节点、隧道地址、FEC 和已启用的订阅 URL。 |
-| `/opt/musicbox-tsubasa/yamabiko-socks.toml` | 配合 Clash 使用。Yamabiko 在客户端回环地址提供 SOCKS5 服务。 |
+| `/opt/musicbox-tsubasa/yamabiko-socks.toml` | 配合 Clash 或 Surge 使用。Yamabiko 在客户端回环地址提供 SOCKS5 服务。 |
 
 **使用 FlClash / Mihomo**
 
@@ -295,7 +296,12 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 3. 刷新原 Clash 订阅，或导入本地 `clash.yaml`，在 `Proxy` 里手选 `Tsubasa-Yamabiko-17891`。此节点连接本机 `127.0.0.1:17891`。Mihomo 通过 SOCKS5 把流量交给 Yamabiko，后者连接 VPS。开启 TUN 时，请确认 Yamabiko 进程的流量走直连，防止回环。
 4. 若本机端口已占用，执行 `mb --tsubasa sub 18891`，重新复制 SOCKS 配置并刷新 Clash。每台客户端都要运行对应的 Yamabiko，多个网关在同一电脑上使用时请分别指定空闲端口。
 
-本机入口仅供手选，已有的 `Auto` 测速组只包含常规节点。仅安装 Tsubasa 时生成单节点 `Proxy` 组，使用该配置前请先启动 Yamabiko。Surge 和通用 Base64 订阅不含 Tsubasa 的凭据。
+**使用 Surge**
+
+- **Mac**：先运行 `yamabiko -config yamabiko-socks.toml`，刷新 Surge 订阅，再手选 `Tsubasa-Yamabiko-17891`。配置里已开启 `udp-relay`，并让 `yamabiko` 进程直连，防止增强模式下回环。
+- **iPhone / iPad**：节点会显示，但设备上没有 Yamabiko，选中后不能联网。请连接由[软路由](#openwrt-路由器接入-openclash)代理的 Wi-Fi，外出时改用其他节点。
+
+本机入口仅供手选，已有的 `Auto` 测速组只包含常规节点。仅安装 Tsubasa 时生成单节点 `Proxy` 组，使用该配置前请先启动 Yamabiko。Clash、Surge 订阅里只有本机地址，不含 Tsubasa 密钥。通用 Base64 订阅不含此节点。
 
 **直接使用 Yamabiko**
 
@@ -305,7 +311,7 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 
 - 新装网关默认只在 VPS 本地生成文件。需要在线刷新时，在主菜单 `6` 配置 HTTPS 订阅和客户端信任的证书，再执行 `mb --tsubasa publish` 或选择 `18 → 11`。将终端显示的专用 URL 交给 Yamabiko 的订阅功能，或复制发布后更新的 `yamabiko-nodes.toml`。NAT 机器还需映射 HTTPS 所用的 TCP 端口。内外端口不同时，请将 URL 中的端口改为公网 TCP 端口。
 - 原生订阅使用独立随机令牌，只有节点列表可通过该 URL 下载。请保管好链接和所有客户端文件，勿上传 GitHub。自签证书须先在客户端建立信任。切换域名、重配或停用订阅服务后，旧专用链接会撤销，需要时请重新发布。
-- `mb --tsubasa unpublish` 撤销原生链接，`mb --tsubasa sub-off` 从 Clash 移除本机入口。两项独立控制。撤销链接无法收回已下载的密钥，若密钥泄露需更换。SOCKS 模式使用独立的静态配置，公网地址或密钥发生变化后请重新导出并复制。
+- `mb --tsubasa unpublish` 撤销原生链接，`mb --tsubasa sub-off` 从 Clash 和 Surge 订阅移除本机入口。两项独立控制。撤销链接无法收回已下载的密钥，若密钥泄露需更换。SOCKS 模式使用独立的静态配置，公网地址或密钥发生变化后请重新导出并复制。
 
 **小内存 VPS**
 
@@ -322,7 +328,7 @@ v0.3.3 起，新装的网关使用 `/24` 网段和 `peers.toml`，每位使用�
 | 为某人单独发布订阅 | `mb --tsubasa publish <名称>`，撤销用 `unpublish <名称>` |
 | 移除客户端 | `mb --tsubasa client-del <名称>`，其密钥立即失效 |
 
-`default` 是安装时生成的主客户端，沿用原来的顶层文件，供 Clash 本机入口和原有订阅使用，不能移除。增删客户端时网关会重启，在线的客户端几秒内自动重连。
+`default` 是安装时生成的主客户端，沿用原来的顶层文件，供 Clash、Surge 本机入口和原有订阅使用，不能移除。增删客户端时网关会重启，在线的客户端几秒内自动重连。
 
 **旧版网关迁移。** v0.3.2 及更早版本安装的网关是 `/30` 单客户端。执行 `mb --tsubasa migrate`（或 `18 → 16`），原客户端保留为 `default`，密钥和 `.2` 地址不变，已经分发出去的 `/30` 客户端配置不用修改就能继续连接。迁移失败会自动还原。
 
@@ -538,8 +544,8 @@ tc qdisc show
 | `mb --tsubasa check` | 检查架构、内存和网关条件 |
 | `mb --tsubasa status` | 查看服务状态、UDP 监听和内存占用 |
 | `mb --tsubasa export` | 仅导出本地 Yamabiko 文件 |
-| `mb --tsubasa sub [端口]` | 导出文件并将本机 SOCKS5 入口并入 Clash，首次默认 17891 |
-| `mb --tsubasa sub-off` | 从 Clash 移除本机入口 |
+| `mb --tsubasa sub [端口]` | 导出文件并将本机 SOCKS5 入口加入 Clash 和 Surge 订阅，首次默认 17891 |
+| `mb --tsubasa sub-off` | 从 Clash 和 Surge 订阅移除本机入口 |
 | `mb --tsubasa publish [名称]` | 在现有 HTTPS 订阅站点开启或查看某客户端独立的 Yamabiko 链接 |
 | `mb --tsubasa unpublish [名称]` | 撤销原生订阅链接 |
 | `mb --tsubasa upgrade [版本]` | 原地升级网关、转发与加固通道，默认最新版，失败自动回退 |
@@ -637,6 +643,12 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.6
+
+- `mb --tsubasa sub` 同时把 Tsubasa 节点加入 Clash 和两份 Surge 订阅，原链接不变。已启用过的网关，更新脚本后运行一次 `mb` 会自动补上 Surge 节点。
+- 新装 Yamabiko 网关后询问是否加入订阅。
+- 运行 `bash tests/test_tsubasa_subscription.sh` 可离线检查两种订阅的生成、移除和升级补齐。
 
 ### v0.3.5
 

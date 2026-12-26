@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.5 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.6 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,10 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.6
+#    • mb --tsubasa sub 同时写入 Clash 和两份 Surge 订阅，节点仅供手选，设备上须运行 Yamabiko
+#    • 新装 Yamabiko 网关后询问是否加入订阅
 #
 #  v0.3.5
 #    • Tsubasa 不再固定版本：安装和升级默认取上游最新版，也可指定版本，查询失败时用内置的 312.25
@@ -104,7 +108,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.5"
+readonly VERSION="0.3.6"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router+ts-latest"
@@ -11931,6 +11935,12 @@ _subscription_files_current() {
             _ts_public_state && [[ "$ts_uuid" == "$uuid" && -s "$dir/yamabiko-$ts_token.txt" ]] || return 1
         fi
     fi
+    # v0.3.6 前只有 Clash 含 Tsubasa 入口，Surge 缺少时视为过期，升级后自动补齐
+    if grep -q '^  - name: Tsubasa-Yamabiko-' "$dir/clash.yaml" 2>/dev/null; then
+        for f in surge.conf surge-vless.conf; do
+            grep -q '^Tsubasa-Yamabiko-' "$dir/$f" 2>/dev/null || return 1
+        done
+    fi
     # 旧版本没有 surge-vless.conf，缺文件即视为过期，升级后自动补齐
     for f in $SUB_FILES; do
         [[ -f "$dir/$f" ]] || return 1
@@ -12183,11 +12193,11 @@ _clash_proxy_block() {
 #   surge.conf        兼容版，不含 VLESS。Surge 解析配置时遇到未知代理类型会整份拒载，
 #                     iOS 5.x / Mac 6.12 以下的客户端必须继续用这一份。
 #   surge-vless.conf  完整版，含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+。
-gen_surge_sub()       { _gen_surge_profile 0; }
-gen_surge_vless_sub() { _gen_surge_profile 1; }
+gen_surge_sub()       { _gen_surge_profile 0 "${1:-}"; }
+gen_surge_vless_sub() { _gen_surge_profile 1 "${1:-}"; }
 
-_gen_surge_profile() {  # include_vless(0|1)
-    local with_vless="${1:-0}"
+_gen_surge_profile() {  # include_vless(0|1) [skip-ts]
+    local with_vless="${1:-0}" bridge label rules=""
     local ipv4 ipv6 addr cc proto core cfg body="" names=""
     ipv4=$(get_ipv4); ipv6=$(get_ipv6); addr="$ipv4"; [[ -z "$addr" ]] && addr="$ipv6"
     cc=$(get_ip_country "$ipv4"); [[ -z "$cc" || "$cc" == "XX" ]] && cc=$(get_ip_country "$ipv6")
@@ -12245,6 +12255,15 @@ _gen_surge_profile() {  # include_vless(0|1)
             [[ -n "$line" ]] && { body+="$line"$'\n'; names+="${names:+, }${label}"; }
         done < <(db_instances "$core" "$proto")
     done
+    # 与 Clash 相同的本机入口，排在最后供手选。SOCKS5 的 UDP 转发在 Surge 中默认关闭，须显式开启。
+    # PROCESS-NAME 仅 Surge Mac 生效（iOS 会忽略），防止增强模式把 Yamabiko 自身的流量绕回来。
+    if [[ "${2:-}" != skip-ts && -f "$TS_HOME/clash.port" ]] && _ts_gateway_profile; then
+        bridge=$(_ts_bridge_port) || return 1
+        label="Tsubasa-Yamabiko-$bridge"
+        body+="$label = socks5, 127.0.0.1, $bridge, udp-relay=true"$'\n'
+        names+="${names:+, }$label"
+        rules=$'PROCESS-NAME,yamabiko,DIRECT\n'
+    fi
     local note="# 兼容版：不含 VLESS，适用于全部 Surge 版本"
     [[ "$with_vless" == "1" ]] && note="# 含 VLESS：需要 Surge iOS 6.0+ / Mac 6.12+，旧版本请使用 /surge 订阅"
     cat <<EOF
@@ -12258,7 +12277,7 @@ ${body}
 Proxy = select, ${names:-DIRECT}
 
 [Rule]
-GEOIP,CN,DIRECT
+${rules}GEOIP,CN,DIRECT
 FINAL,Proxy
 EOF
 }
@@ -12273,7 +12292,7 @@ generate_sub_files() {
                 return 1
             fi
             # 网关损坏时仍须刷新其他协议，特别是已撤销的账户。
-            _warn "网关配置异常，暂从 Clash 移除本机入口，其他协议照常刷新"
+            _warn "网关配置异常，暂从 Clash 和 Surge 订阅移除本机入口，其他协议照常刷新"
             bridge_mode="skip-ts"
         fi
     fi
@@ -12287,8 +12306,8 @@ generate_sub_files() {
         _err "无法创建订阅文件暂存目录"; return 1; }
     if ! gen_v2ray_sub >"$stage/base64" ||
        ! gen_clash_sub "$bridge_mode" >"$stage/clash.yaml" ||
-       ! gen_surge_sub >"$stage/surge.conf" ||
-       ! gen_surge_vless_sub >"$stage/surge-vless.conf"; then
+       ! gen_surge_sub "$bridge_mode" >"$stage/surge.conf" ||
+       ! gen_surge_vless_sub "$bridge_mode" >"$stage/surge-vless.conf"; then
         rm -rf "$stage"
         _err "订阅内容生成失败，原文件保持不变"
         return 1
@@ -15188,8 +15207,10 @@ _ts_sub_enable() {
         return 1
     fi
     uuid=$(get_sub_uuid) || return 1
-    _info "Clash 配置 $CFG/subscription/$uuid/clash.yaml（原 /clash 地址不变）"
-    _info "电脑上运行 yamabiko -config yamabiko-socks.toml，再手动选 Tsubasa-Yamabiko-$port"
+    _ok "已加入 Clash 和 Surge 订阅，节点 Tsubasa-Yamabiko-$port，原订阅链接不变，请在客户端刷新"
+    _info "本地文件在 $CFG/subscription/$uuid/，含 clash.yaml、surge.conf 和 surge-vless.conf"
+    _info "节点指向设备本机 127.0.0.1:$port，设备上须先运行 yamabiko -config yamabiko-socks.toml，再手选该节点"
+    _info "软路由用 mb --tsubasa router 安装。手机不能单独使用此节点，连家里 Wi-Fi 由软路由代理即可"
     _info "客户端文件在 $TS_HOME，原生订阅 yamabiko.txt，完整配置 yamabiko-nodes.toml。请私下复制。"
     [[ -f "$TS_HOME/sub.token" ]] || _info "原生节点仅保存在本地。需要 HTTPS 链接可用 mb --tsubasa publish"
     return 0
@@ -15199,10 +15220,10 @@ _ts_sub_disable() {
     [[ -f "$TS_HOME/clash.port" ]] || return 0
     rm -f "$TS_HOME/clash.port" || return 1
     if ! generate_sub_files; then
-        _warn "请检查订阅文件并重新生成，旧的 Clash 文件可能还含本机入口"
+        _warn "请检查订阅文件并重新生成，旧的 Clash、Surge 文件可能还含本机入口"
         return 1
     fi
-    _ok "已从 Clash 移除本机入口"
+    _ok "已从 Clash 和 Surge 订阅移除本机入口"
 }
 
 # 专用令牌不写入常规订阅或 Nginx 配置。HTTPS 路由只匹配一个固定长度的文件名，
@@ -15529,7 +15550,7 @@ _ts_deploy() (
     if [[ "$mode" == tun ]]; then
         _ts_export || _warn "本地节点文件生成失败，可使用 mb --tsubasa sub 重试"
         _info "菜单 17 可为每位使用者单独添加客户端（独立密钥），最多 64 个。"
-        _info "菜单 10 可将本机 Yamabiko 入口并入 Clash，菜单 11 单独发布原生订阅。"
+        _info "菜单 10 可将本机 Yamabiko 入口加入 Clash 和 Surge 订阅，菜单 11 单独发布原生订阅。"
     fi
 )
 
@@ -15586,7 +15607,11 @@ _ts_install() (
     elif ! ss -H -lun "sport = :$target" | grep -q .; then
         _warn "暂未检测到 UDP $target，请确认目标服务已开启并监听本机回环地址"
     fi
-    _ts_deploy "$mode" "$(_ts_listen_value "$TS_P1" "$TS_P2")" "$endpoint" "$target" "$fec"
+    _ts_deploy "$mode" "$(_ts_listen_value "$TS_P1" "$TS_P2")" "$endpoint" "$target" "$fec" || return 1
+    [[ "$mode" == tun ]] || return 0
+    read -rp "  将 Tsubasa 节点加入 Clash 和 Surge 订阅?（设备上须运行 Yamabiko）[Y/n]: " choice || return 0
+    [[ "$choice" =~ ^[nN]$ ]] || _ts_sub_enable || _warn "未能加入订阅，网关不受影响，可用 mb --tsubasa sub 重试"
+    return 0
 )
 
 #───────────────────────────────────────────────────────────────────────────────
@@ -15899,10 +15924,10 @@ tsubasa_menu() {
         _item 7 "重启"
         _item 8 "查看日志"
         _item 9 "卸载 Tsubasa"
-        _item 10 "生成 Yamabiko 文件并将本机 SOCKS5 加入 Clash 手动组"
+        _item 10 "将 Tsubasa 节点加入 Clash 和 Surge 订阅（设备上须运行 Yamabiko）"
         _item 11 "开启或查看 Yamabiko 专用 HTTPS 订阅（含密钥）"
         _item 12 "撤销 Yamabiko 订阅链接"
-        _item 13 "从 Clash 移除本机入口"
+        _item 13 "从 Clash 和 Surge 订阅移除 Tsubasa 节点"
         _item 14 "仅导出本地 Yamabiko 文件"
         _item 15 "升级到最新版（含加固通道，失败自动回退）"
         _item 16 "旧版单客户端网关迁移为多客户端"
@@ -18831,8 +18856,8 @@ case "${1:-}" in
   --cert-fix        重新识别现有证书并补齐自动续期链路（恢复备份后用）
   --tsubasa [check|status]  进入 Tsubasa 菜单、检查网关条件或查看状态
   --tsubasa export          仅生成本地 Yamabiko 文件，不改变 Clash 和发布设置
-  --tsubasa sub [本机端口]  导出 Yamabiko 文件，合并本机 SOCKS5 到 Clash（默认 17891）
-  --tsubasa sub-off         从 Clash 移除本机 SOCKS5
+  --tsubasa sub [本机端口]  导出 Yamabiko 文件，加入 Clash 和 Surge 订阅（默认 17891）
+  --tsubasa sub-off         从 Clash 和 Surge 订阅移除本机 SOCKS5
   --tsubasa publish [名称]  开启或查看某客户端的专用 Yamabiko HTTPS 订阅（默认 default）
   --tsubasa unpublish [名称] 撤销该客户端的专用 Yamabiko 链接
   --tsubasa upgrade [版本]  原地升级 Tsubasa 与加固通道，默认最新版，失败自动回退。协议换代时先提示

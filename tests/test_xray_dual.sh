@@ -19,7 +19,7 @@ _listen_addr(){ echo 127.0.0.1; }
 # Tests must never touch the real service manager.
 svc(){ fail "unexpected service action $*"; }
 init_db || fail init
-[[ "$VERSION" == 0.3.5 && "$(proto_core vless-reality)" == singbox &&
+[[ "$VERSION" == 0.3.6 && "$(proto_core vless-reality)" == singbox &&
    "$(proto_core snell-v6)" == snell && "$(proto_core vless-xhttp-enc)" == xray_core ]] || fail identity
 _ask_yes(){ return 0; }
 select_protocol <<<"19,20,21" >/dev/null 2>&1 || fail menu

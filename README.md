@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.4`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.5`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -240,7 +240,7 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 
 ### Tsubasa 隧道
 
-脚本从 [Tsubasa 300.07](https://github.com/AFK-in-RL/tsubasa/releases/tag/v300.07) 下载 Linux 静态程序，核对 SHA-256、版本和架构后安装，无需在 VPS 上编译 Go。上游采用 PolyForm Noncommercial 许可证，用于付费服务需另行取得作者的商业授权。建议 [Yamabiko 客户端](https://github.com/AFK-in-RL/yamabiko/releases/tag/v300.07) 与服务端使用同一版本，至少为 rc.3，否则 TCP 不走 streams。
+脚本默认安装 [Tsubasa 最新版](https://github.com/AFK-in-RL/tsubasa/releases/latest)，下载 Linux 静态程序，核对 SHA-256、版本和架构后安装，无需在 VPS 上编译 Go。上游采用 PolyForm Noncommercial 许可证，用于付费服务需另行取得作者的商业授权。[Yamabiko 客户端](https://github.com/AFK-in-RL/yamabiko/releases) 请使用与服务端相同的版本号，规则见 [版本与升级](#版本与升级)。
 
 | 系统 | 服务管理 | 支持的架构 |
 | --- | --- | --- |
@@ -290,7 +290,7 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 
 **使用 FlClash / Mihomo**
 
-1. 通过 SFTP 将 `yamabiko-socks.toml` 安全复制到运行 FlClash 的电脑。安装与服务端匹配的 [Yamabiko](https://github.com/AFK-in-RL/yamabiko/releases/tag/v300.07)。
+1. 通过 SFTP 将 `yamabiko-socks.toml` 安全复制到运行 FlClash 的电脑。安装与服务端版本号相同的 [Yamabiko](https://github.com/AFK-in-RL/yamabiko/releases)（用 `mb --tsubasa status` 查看）。
 2. Windows 在程序目录用 PowerShell 执行 `.\yamabiko.exe -config .\yamabiko-socks.toml`。Linux 执行 `yamabiko -config yamabiko-socks.toml`。使用期间保持该进程运行，无需在 VPS 上另开 SOCKS5 端口。
 3. 刷新原 Clash 订阅，或导入本地 `clash.yaml`，在 `Proxy` 里手选 `Tsubasa-Yamabiko-17891`。此节点连接本机 `127.0.0.1:17891`。Mihomo 通过 SOCKS5 把流量交给 Yamabiko，后者连接 VPS。开启 TUN 时，请确认 Yamabiko 进程的流量走直连，防止回环。
 4. 若本机端口已占用，执行 `mb --tsubasa sub 18891`，重新复制 SOCKS 配置并刷新 Clash。每台客户端都要运行对应的 Yamabiko，多个网关在同一电脑上使用时请分别指定空闲端口。
@@ -299,7 +299,7 @@ Tsubasa 网关可单独导出 [Yamabiko 原生订阅并接入 Clash](#yamabiko-�
 
 **直接使用 Yamabiko**
 
-通过 SFTP 复制 `yamabiko-nodes.toml`，以管理员权限执行 `.\yamabiko.exe -config .\yamabiko-nodes.toml` 或 `sudo yamabiko -config yamabiko-nodes.toml`。Windows 的 TUN 模式按上游要求准备 `wintun.dll`。直接导入 `yamabiko.txt` 中的 URI 时，需另行确认客户端的 `tun-addr` 和 FEC。同一个客户端的两种运行方式选一种即可；给其他人用请为其单独添加客户端。
+通过 SFTP 复制 `yamabiko-nodes.toml`，以管理员权限执行 `.\yamabiko.exe -config .\yamabiko-nodes.toml` 或 `sudo yamabiko -config yamabiko-nodes.toml`。Windows 的 TUN 模式按上游要求准备 `wintun.dll`。直接导入 `yamabiko.txt` 中的 URI 时，需另行确认客户端的 FEC 设置。同一个客户端的两种运行方式选一种即可；给其他人用请为其单独添加客户端。
 
 **可选的 HTTPS 订阅**
 
@@ -328,13 +328,23 @@ v0.3.3 起，新装的网关使用 `/24` 网段和 `peers.toml`，每位使用�
 
 **端口范围与多路径。** 安装时监听端口可填范围，如 `15300-15303`（最多 64 个）。客户端会在各端口之间挑选两个方向上丢包最少的路径，某个端口被封时也能换到其他端口。端口范围要求公网端口与内部端口一致，NAT 机需 1:1 映射整段端口。网关模式会询问客户端的 `paths`（1–8），丢包严重的线路建议设为 2–4。
 
-#### 升级到 300.07
+#### 版本与升级
 
-`mb --tsubasa upgrade`（或 `18 → 15`）会把网关、单端口转发和加固通道原地升级到脚本内置的版本。程序先下载并校验，然后替换并重启服务；健康检查不通过时自动换回旧程序。原本已停止的服务升级后保持停止。
+v0.3.5 起不再固定 Tsubasa 版本，上游发新版后无需更新 musicbox。
 
-- 上游从 300.01 起改用"代数.构建号"的版本号，线协议仍为 1，300.xx 与 1.0.0-rc.2.x 可以互通。
-- **streams 不互通。** rc.3 起 TCP streams 改用条带格式，服务端或 Yamabiko 任一端低于 rc.3 时，连接仍能建立，但 TCP 会退回按包传输，在丢包线路上速度明显下降。请把 Yamabiko 一并升级到 [300.07](https://github.com/AFK-in-RL/yamabiko/releases/tag/v300.07)。
-- 300.xx 的 `-version` 输出末尾多了 `; fec <内核>`，v0.3.2 的校验会把它判为版本不符，因此旧脚本无法安装新版本。请先更新 musicbox。
+| 操作 | 命令 |
+| --- | --- |
+| 升级到最新版 | `mb --tsubasa upgrade`（或 `18 → 15`），网关和加固通道一起升级 |
+| 安装或切换到指定版本 | `mb --tsubasa upgrade 312.25`，最低 310.29 |
+| 安装时固定版本 | 运行前设置环境变量 `MUSICBOX_TS_VERSION=312.25` |
+| 升级路由器 | `tsubasa-router update`，或 `tsubasa-router update 312.25` |
+
+- **不会自动升级。** 只在执行上面的命令时更新，避免两端版本错开后突然断线。
+- **同一代互通，换代必须两端一起升级。** 版本号形如 `312.25`，310–319 属于同一代。同代内可以只升级一端。换代后新旧协议完全不能连接，脚本会读取程序自报的协议版本，发现变化时先说明后果再询问，默认不升级。
+- **换代时的顺序：** 先在 VPS 执行 `mb --tsubasa upgrade` 并确认，隧道随即断开；再在路由器执行 `tsubasa-router update`。如果 VPS 还没升级，路由器会拒绝单独换代。路由器断线期间需能经其他节点或直连访问 GitHub。
+- **失败自动回退。** 程序先下载并校验，再替换并重启；健康检查不通过时换回旧程序。原本已停止的服务升级后保持停止。
+- **校验方式。** 基准版本 312.25 的 SHA-256 写在脚本里；其他版本使用同一 release 的官方 `SHA256SUMS` 文件。后者能发现下载损坏和镜像篡改，但不能防范上游账号被盗。在意这一点时请固定版本。
+- **从 v0.3.4 及更早版本升级：** 300 / 301 属于旧协议，与 310 以上不互通。更新 musicbox 后执行 `mb --tsubasa upgrade`；路由器需重新下载脚本再更新：`curl -fsSL -o /tmp/tsubasa-openwrt.sh https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh && sh /tmp/tsubasa-openwrt.sh update`。原有密钥和配置不变。
 
 ### Tsubasa 加固通道（中转 ⇄ 落地）
 
@@ -356,7 +366,7 @@ v0.3.3 起，新装的网关使用 `/24` 网段和 `peers.toml`，每位使用�
 - 落地机有多个公网 IP 时，请填中转机实际访问的那个 IP，并确认它就是落地机发往中转机时使用的源地址。上游服务端监听 `0.0.0.0`，回包按路由选择源地址；源地址不一致时，中转端会收不到回包，接入时会提示"暂未收到响应"。
 - 不使用 `tsubasa-client`。实测它一次只服务一个本地发送方，多个来源同时发送时只有一个能收到回包，不适合多用户中转。
 - 落地端增删中转机会重启服务，已接入的中转机几秒内重连，期间可能丢少量 UDP 包。
-- `mb --tslink status` 查看两端状态，`mb --tslink unlink <别名>` 移除通道（会列出依赖该通道的 Realm 规则）。加固通道与网关使用同一个 `mb --tsubasa upgrade` 升级。
+- `mb --tslink status` 查看两端状态，`mb --tslink unlink <别名>` 移除通道（会列出依赖该通道的 Realm 规则）。接入码带有落地机的版本，新接入的中转机会安装同一版本。升级时在落地机和每台中转机上分别执行 `mb --tslink upgrade`，换代时须同时进行。
 
 ### OpenWrt 路由器接入 OpenClash
 
@@ -375,7 +385,7 @@ LAN 设备 ──> OpenClash ──socks5 127.0.0.1:17891──> yamabiko ══
 
 **安装**
 
-1. 在 VPS 上执行 `mb --tsubasa router`（或 `18 → 17 → 6`）。首次执行会为路由器建立独立客户端，然后显示安装命令和以 `mbrt1,` 开头的接入码。
+1. 在 VPS 上执行 `mb --tsubasa router`（或 `18 → 17 → 6`）。首次执行会为路由器建立独立客户端，然后显示安装命令和以 `mbrt2,` 开头的接入码。接入码带有服务端版本，路由器会安装同一版本的 Yamabiko。
 2. 在路由器上执行显示的命令，粘贴接入码。
 3. 按提示接入并重启 OpenClash，在面板里选择节点 `Tsubasa`。
 
@@ -390,7 +400,7 @@ LAN 设备 ──> OpenClash ──socks5 127.0.0.1:17891──> yamabiko ══
 | `tsubasa-router openclash [策略组]` | 接入 OpenClash。不写策略组时加入所有手动选择（select）组 |
 | `tsubasa-router openclash-off` | 从 OpenClash 移除 |
 | `tsubasa-router stop` / `start` / `restart` | 停止后看门狗不会再拉起，重启路由器也不会自动运行 |
-| `tsubasa-router update` | 更新到脚本内置的 Yamabiko 版本，检查不通过时换回旧程序。更新脚本本身：重新下载后执行 `sh /tmp/tsubasa-openwrt.sh update` |
+| `tsubasa-router update [版本]` | 更新 Yamabiko，默认最新版，检查不通过时换回旧程序。更新脚本本身：重新下载后执行 `sh /tmp/tsubasa-openwrt.sh update` |
 | `tsubasa-router uninstall` | 卸载程序、配置、看门狗和 OpenClash 模块 |
 
 **说明**
@@ -399,10 +409,10 @@ LAN 设备 ──> OpenClash ──socks5 127.0.0.1:17891──> yamabiko ══
 - Yamabiko 以 `nobody:nogroup` 运行。OpenClash 的防火墙规则跳过 `nogroup`，因此它连接 VPS 的流量不会被再次代理。
 - 看门狗每 2 分钟经 SOCKS5 访问一次测试网址，连续 3 次失败就重启 Yamabiko，用来处理"进程还在但 SOCKS5 无响应"的情况。仍不恢复时逐步拉长重启间隔，最长约 48 分钟。建议在 OpenClash 中保留 Hysteria2 等节点作为备用。
 - 公网地址是域名时，模块会把它加入 `fake-ip-filter`（黑名单模式），避免解析到 fake-ip。
-- 从 GitHub 下载慢时，可在命令前加 `TR_MIRROR=<加速前缀>`，或用 `TR_FILE=<压缩包路径>` 指定手动下载的文件。两种方式都会核对 SHA-256。
-- 刷写固件后需要重新安装。`mb --tsubasa router` 可随时重新显示同一个接入码。
+- 从 GitHub 下载慢时，可在命令前加 `TR_MIRROR=<加速前缀>`，或用 `TR_FILE=<压缩包路径>` 指定手动下载的文件。两种方式都会核对 SHA-256，校验值始终直接取自 GitHub，不经过加速前缀。
+- 刷写固件后需要重新安装。`mb --tsubasa router` 可随时重新显示接入码。
 
-**FlClash**：v0.9.6 起内核由 mihomo 换成 Concord，同样不支持 Tsubasa。桌面版可按上文「使用 FlClash / Mihomo」用 Yamabiko 桥接，建议先执行 `mb --tsubasa client-add pc`，为电脑使用独立的 `clients/pc/yamabiko-socks.toml`。Yamabiko 没有安卓版，安卓手机请连接上述路由器，或使用经加固通道中转的普通节点。
+**FlClash**：v0.9.6 起内核由 mihomo 换成 Concord，同样不支持 Tsubasa。桌面版可按上文「使用 FlClash / Mihomo」用 Yamabiko 桥接，建议先执行 `mb --tsubasa client-add pc`，为电脑使用独立的 `clients/pc/yamabiko-socks.toml`。Yamabiko 官方没有安卓版，安卓手机请连接上述路由器，或使用经加固通道中转的普通节点。
 
 ### NAT 机资源限制
 
@@ -532,7 +542,7 @@ tc qdisc show
 | `mb --tsubasa sub-off` | 从 Clash 移除本机入口 |
 | `mb --tsubasa publish [名称]` | 在现有 HTTPS 订阅站点开启或查看某客户端独立的 Yamabiko 链接 |
 | `mb --tsubasa unpublish [名称]` | 撤销原生订阅链接 |
-| `mb --tsubasa upgrade` | 原地升级网关、转发与加固通道，失败自动回退 |
+| `mb --tsubasa upgrade [版本]` | 原地升级网关、转发与加固通道，默认最新版，失败自动回退 |
 | `mb --tsubasa migrate` | 旧版 `/30` 单客户端网关迁移为多客户端 |
 | `mb --tsubasa clients` | 列出网关客户端 |
 | `mb --tsubasa router [名称]` | 生成 OpenWrt 路由器的安装命令与接入码 |
@@ -627,6 +637,13 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.5
+
+- Tsubasa 不再固定版本，安装和升级默认取上游最新版，也可指定版本。详见 [版本与升级](#版本与升级)。
+- 适配上游 310 起的新协议。协议换代前先提示并询问，路由器和中转机的接入码带有服务端版本，自动安装同一版本。
+- 原生链接带上分配的隧道地址，导入后不会选到被网关拒绝的地址。
+- 运行 `bash tests/test_tsubasa_versions.sh` 可离线检查版本选择、校验、换代提示和回退。
 
 ### v0.3.4
 

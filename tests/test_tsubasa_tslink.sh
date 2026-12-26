@@ -12,18 +12,16 @@ mkdir -p "$SONGBOX_CFG_DIR" "$MUSICBOX_TEST_TS_HOME" "$MUSICBOX_TEST_TSL_HOME"
 # shellcheck source=../musicbox.sh
 source "$ROOT_DIR/musicbox.sh"
 
-# --- 版本输出：300.xx 末尾多了 "; fec …"，旧格式也要接受，其他版本或架构一律拒绝
-_ts_version_ok "tsubasa-tun $TS_VER (wire protocol 1; go1.27.3 linux/amd64; fec gfni512)" tsubasa-tun amd64 ||
-    fail "300.xx -version format rejected"
-_ts_version_ok "tsubasa-server $TS_VER (wire protocol 1; go1.27.3 linux/arm64)" tsubasa-server arm64 ||
-    fail "older -version format rejected"
-_ts_version_ok "tsubasa-tun 1.0.0-rc.2.5 (wire protocol 1; go1.27 linux/amd64)" tsubasa-tun amd64 &&
-    fail "wrong release accepted"
-_ts_version_ok "tsubasa-tun $TS_VER (wire protocol 1; go1.27.3 linux/arm64; fec neon)" tsubasa-tun amd64 &&
-    fail "wrong architecture accepted"
-_ts_version_ok "tsubasa-tun $TS_VER (wire protocol 2; go1.27.3 linux/amd64; fec gfni512)" tsubasa-tun amd64 &&
-    fail "wire protocol 2 accepted"
-pass "release version check accepts both -version formats and nothing else"
+# --- 版本输出：末尾的 "; fec …" 可有可无，程序名、版本、架构必须相符
+v="tsubasa-tun 312.25 (wire protocol 2; go1.27.5 linux/amd64; fec gfni512)"
+_ts_version_ok "$v" tsubasa-tun amd64 312.25 || fail "current -version format rejected"
+_ts_version_ok "tsubasa-server 312.25 (wire protocol 2; go1.27.5 linux/arm64)" tsubasa-server arm64 312.25 ||
+    fail "-version without fec rejected"
+_ts_version_ok "$v" tsubasa-tun amd64 312.26 && fail "wrong release accepted"
+_ts_version_ok "$v" tsubasa-tun arm64 312.25 && fail "wrong architecture accepted"
+_ts_version_ok "$v" tsubasa-server amd64 312.25 && fail "wrong program accepted"
+_ts_version_ok "$v junk" tsubasa-tun amd64 312.25 && fail "trailing text accepted"
+pass "release version check matches program, release and architecture"
 
 # --- 端口与范围
 _ts_parse_ports 15300 && [[ "$TS_P1 $TS_P2" == "15300 15300" ]] || fail "single port"
@@ -71,11 +69,14 @@ pass "Yamabiko client config carries paths, /24 address and streams"
     printf 'mode = "server"\nlisten = ":15400"\ntun = "mbtl0"\ntun-addr = "10.233.88.1/24"\npeers = "%s"\nfec = true\nobfs = true\n' "$TSL_PEERS"
 } >"$TSL_CONF"
 { echo "# Managed by musicbox: tslink peers"; _ts_peer_block hk "$k2" 10.233.88.2; } >"$TSL_PEERS"
+mkdir -p "$TSL_HOME/bin"
+printf '#!/bin/sh\necho "tsubasa-tun 312.25 (wire protocol 2; go1.27.5 linux/amd64; fec gfni512)"\n' >"$TSL_BIN"; chmod 755 "$TSL_BIN"
 code=$(_tsl_code hk) || fail "code generation"
 [[ "$code" =~ ^mbtl1:[A-Za-z0-9+/=]+$ ]] || fail "code charset"
 decoded=$(printf '%s' "${code#mbtl1:}" | base64 -d)
 grep -qx 'server=203.0.113.9:15400' <<<"$decoded" && grep -qx 'addr=10.233.88.2/24' <<<"$decoded" &&
-    grep -qx 'peer=10.233.88.1' <<<"$decoded" && grep -qx "key=$k2" <<<"$decoded" && grep -qx 'fec=true' <<<"$decoded" ||
+    grep -qx 'peer=10.233.88.1' <<<"$decoded" && grep -qx "key=$k2" <<<"$decoded" && grep -qx 'fec=true' <<<"$decoded" &&
+    grep -qx 'rel=312.25' <<<"$decoded" && grep -qx 'wire=2' <<<"$decoded" ||
     fail "code content"
 _tsl_code nobody >/dev/null && fail "code for unknown relay"
 _tsl_valid_alias jp && _tsl_valid_alias a1234567890 && fail "11-char alias accepted (interface name limit)"

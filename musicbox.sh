@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.4 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.5 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,10 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.5
+#    • Tsubasa 不再固定版本：安装和升级默认取上游最新版，也可指定版本，查询失败时用内置的 312.25
+#    • 适配上游 310 起的新协议。协议换代时升级前先提示；接入码带服务端版本，路由器和中转机自动装同版本
 #
 #  v0.3.4
 #    • 新增 OpenWrt 路由器客户端 router/tsubasa-openwrt.sh：在路由器上运行 Yamabiko 并接入 OpenClash
@@ -100,10 +104,10 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.4"
+readonly VERSION="0.3.5"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
-readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router"
+readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router+ts-latest"
 
 #───────────────────────────────────────────────────────────────────────────────
 # 脚本更新地址（保留 VLESS_* 环境变量，兼容已安装的旧版本）
@@ -14667,9 +14671,13 @@ realm_menu() {
 #───────────────────────────────────────────────────────────────────────────────
 # Tsubasa 单实例。网关和单端口转发使用不同的上游程序，独立于 Sing-box 和备份库。
 #───────────────────────────────────────────────────────────────────────────────
-readonly TS_VER="300.07"
-# rc.3 起 streams 换为条带格式，不与 rc.2.x 互通；客户端低于此版本时 TCP 退回按包传输。
-readonly TS_STREAMS_MIN="1.0.0-rc.3"
+# 核对过的基准版本（查询不到最新版时使用）、支持的最低版本，以及核对过的线协议版本。
+readonly TS_VER="312.25"
+readonly TS_MIN_VER="310.29"
+readonly TS_WIRE_KNOWN=2
+TS_PICK="$TS_VER"
+readonly TS_REPO="https://github.com/AFK-in-RL/tsubasa"
+readonly TS_RAW="https://raw.githubusercontent.com/AFK-in-RL/tsubasa/main"
 readonly TS_SVC="musicbox-tsubasa"
 readonly TS_HOME="${MUSICBOX_TEST_TS_HOME:-/opt/musicbox-tsubasa}"
 readonly TS_CONF="$TS_HOME/server.toml"
@@ -14854,7 +14862,8 @@ _ts_subnet() {
 }
 
 _ts_check() (
-    _info "系统 $(_mb_os_id) / $(uname -m)，Tsubasa $TS_VER"
+    _ts_pick_version || return 1
+    _info "系统 $(_mb_os_id) / $(uname -m)，Tsubasa 可安装版本 $TS_PICK"
     _ts_arch >/dev/null || { _err "上游 Linux 仅有 x86_64 和 aarch64 构建，拒绝 32 位架构"; return 1; }
     _ts_os || { _err "需要 Debian / Ubuntu 的 systemd 或 Alpine 的 OpenRC"; return 1; }
     _ts_resources || :
@@ -14887,38 +14896,99 @@ _ts_deps() {
     for cmd in curl openssl ip ss tar gzip install sha256sum jq; do check_cmd "$cmd" || return 1; done
 }
 
-# 固定发布包和官方 release asset 的 SHA-256，避免 latest 选不到 RC 或静默换包。
-_ts_download() {
-    local dir="$1" bin="$2" arch name digest ver
-    arch=$(_ts_arch) || return 1
-    case "$arch" in
-        # SHA256SUMS-300.07（官方 release asset）
-        amd64) digest="e6cb9208af527d92427e191ebe1df085b7d8a20bbc3aaba981dbc5d6656bd20b" ;;
-        arm64) digest="7e025ec3ddf5ccf9955cc17d7ee2bda0b3b22396b7705a292f8eaee4d7f54db8" ;;
-        *) return 1 ;;
+# 版本策略：默认安装上游最新版，不再随脚本固定。
+#   · TS_VER 是发布本脚本时核对过的基准版本，查询不到最新版时使用，校验值内置。
+#   · 其他版本的 SHA-256 取自同一 release 的官方 SHA256SUMS-<版本>。它能发现下载损坏和镜像篡改，
+#     但不能防范上游账号本身被盗；在意这一点时用 MUSICBOX_TS_VERSION 固定版本。
+#   · 上游规则：同一代（首个数字的十位以上相同）互通，换代时两端必须一起升级。
+#     脚本不靠版本号猜，而是读程序自报的线协议版本，协议变化时先提示再动手。
+_ts_valid_rel() { [[ "$1" =~ ^[1-9][0-9]{2,3}\.[0-9]{2,3}$ ]]; }
+
+_ts_rel_num() { printf '%s\n' $(( 10#${1%.*} * 1000 + 10#${1#*.} )); }
+
+_ts_rel_ge() {  # a >= b；旧式版本号（1.0.0-rc.x）视为最旧
+    _ts_valid_rel "$1" || return 1
+    (( $(_ts_rel_num "$1") >= $(_ts_rel_num "$2") ))
+}
+
+_ts_curl() {
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 12 --retry 2 "$@"
+}
+
+# 不走 api.github.com：未登录每小时只有 60 次，共享出口的 VPS 常被限流。
+_ts_latest() {
+    local v
+    v=$(_ts_curl -I --max-time 25 -o /dev/null -w '%{url_effective}' "$TS_REPO/releases/latest" 2>/dev/null)
+    v="${v##*/tag/v}"
+    if ! _ts_valid_rel "$v"; then
+        v=$(_ts_curl --max-time 25 "$TS_RAW/CHANGELOG.md" 2>/dev/null |
+            sed -n 's/^## \([0-9][0-9]*\.[0-9][0-9]*\) .*$/\1/p' | head -n 1)
+    fi
+    _ts_valid_rel "$v" && printf '%s\n' "$v"
+}
+
+# 选定版本写入 TS_PICK。优先级：参数 > MUSICBOX_TS_VERSION > 最新版 > 内置基准版本。
+_ts_pick_version() {  # [版本]
+    local want="${1:-${MUSICBOX_TS_VERSION:-}}"
+    want="${want#v}"
+    if [[ -n "$want" ]]; then
+        _ts_valid_rel "$want" || { _err "版本号应形如 312.25"; return 1; }
+        _ts_rel_ge "$want" "$TS_MIN_VER" || { _err "最低支持 $TS_MIN_VER，更早的版本使用旧协议"; return 1; }
+        TS_PICK="$want"; return 0
+    fi
+    if ! TS_PICK=$(_ts_latest) || ! _ts_rel_ge "$TS_PICK" "$TS_VER"; then
+        _warn "查询不到更新的版本，使用内置的 $TS_VER"
+        TS_PICK="$TS_VER"
+    fi
+}
+
+_ts_digest() {  # 版本 发布包名（不含后缀） -> SHA-256
+    local sums d
+    case "$1/$2" in
+        "$TS_VER/tsubasa-$TS_VER-linux-amd64") echo 8d092ed65d06c7b0ef5d9749bd3439c754ae856cfbf5171e6910690465b9977f; return 0 ;;
+        "$TS_VER/tsubasa-$TS_VER-linux-arm64") echo 42a0d4b6fc53862b5e122a4dc17b67c4bcbc466d3f49aacefb504b6519dba672; return 0 ;;
     esac
-    name="tsubasa-$TS_VER-linux-$arch"
+    sums=$(_ts_curl --max-time 60 "$TS_REPO/releases/download/v$1/SHA256SUMS-$1") || return 1
+    d=$(awk -v f="$2.tar.gz" '{n = $2; sub(/^\*/, "", n)} n == f {print $1}' <<<"$sums")
+    [[ "$d" =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$d"
+}
+
+_ts_download() {  # 目录 程序名 [版本]
+    local dir="$1" bin="$2" rel="${3:-$TS_VER}" arch name digest ver
+    arch=$(_ts_arch) || return 1
+    name="tsubasa-$rel-linux-$arch"
+    digest=$(_ts_digest "$rel" "$name") || { _err "取不到 $rel 的官方校验值"; return 1; }
     _info "下载官方 $name，校验 SHA-256 并试运行"
-    curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 12 --retry 2 --max-time 150 \
-        -o "$dir/archive.tgz" "https://github.com/AFK-in-RL/tsubasa/releases/download/v$TS_VER/$name.tar.gz" || return 1
+    _ts_curl --max-time 150 -o "$dir/archive.tgz" "$TS_REPO/releases/download/v$rel/$name.tar.gz" || return 1
     _verify_sha256 "$dir/archive.tgz" "$digest" || { _err "Tsubasa 发布包校验失败"; return 1; }
     tar -xOzf "$dir/archive.tgz" "$name/$bin" >"$dir/$bin" &&
         chmod 755 "$dir/$bin" || return 1
     ver=$("$dir/$bin" -version 2>/dev/null) || return 1
-    _ts_version_ok "$ver" "$bin" "$arch" || {
+    _ts_version_ok "$ver" "$bin" "$arch" "$rel" || {
         _err "Tsubasa 版本或架构与官方发布包不一致"; return 1; }
 }
 
-# 300.xx 起 -version 末尾追加 "; fec <内核>"，如
-#   tsubasa-tun 300.07 (wire protocol 1; go1.27.3 linux/amd64; fec gfni512)
-# 线协议仍为 1。两种格式都接受，其余部分严格匹配。
-_ts_version_ok() {  # 输出 程序名 架构
-    local ver="$1" bin="$2" arch="$3"
-    case "$ver" in
-        "$bin $TS_VER (wire protocol 1; "*" linux/$arch)") return 0 ;;
-        "$bin $TS_VER (wire protocol 1; "*" linux/$arch; "*")") return 0 ;;
-    esac
-    return 1
+# 例：tsubasa-tun 312.25 (wire protocol 2; go1.27.5 linux/amd64; fec gfni512)，末尾的 fec 段可有可无。
+_ts_version_ok() {  # 输出 程序名 架构 版本
+    local re=' \(wire protocol [0-9]+; [^()]* linux/'"$3"'(; [^()]*)?\)$'
+    [[ "$1" == "$2 $4 ("* && "$1" =~ $re ]]
+}
+
+_ts_bin_wire() {  # 程序路径 -> 线协议版本
+    local out
+    [[ -x "$1" ]] && out=$("$1" -version 2>/dev/null) && [[ "$out" =~ \(wire\ protocol\ ([0-9]+)\; ]] &&
+        printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# 新旧程序的线协议不同则说明后果并确认。$3 说明另一端是谁。默认不升级。
+_ts_wire_confirm() {  # 旧程序 新程序 另一端
+    local old new
+    old=$(_ts_bin_wire "$1"); new=$(_ts_bin_wire "$2")
+    [[ -n "$new" ]] || { _err "读不到新版本的协议版本"; return 1; }
+    [[ "$old" == "$new" ]] && return 0
+    _warn "协议版本变化：${old:-未知} → $new。新旧协议完全不互通，升级后$3会立即断开，直到它们也升级。"
+    (( new <= TS_WIRE_KNOWN )) || _warn "本脚本只在协议 $TS_WIRE_KNOWN 上核对过，建议先更新 musicbox"
+    _ask_yes "已准备好同时升级另一端，继续?"
 }
 
 _ts_bin_version() {  # 程序路径 -> 发布号（如 300.07 或 1.0.0-rc.2.5）
@@ -14965,7 +15035,7 @@ _ts_peer_block() {  # 名称 密钥 内网IP
     printf '\n[%s]\npassword = "%s"\nips = ["%s"]\n' "$1" "$2" "$3"
 }
 
-# Yamabiko 客户端配置。网关的 streams 需客户端 ≥ rc.3，否则 TCP 退回按包传输。
+# Yamabiko 客户端配置。
 _ts_client_toml() {  # 密钥 端点 tun-addr fec paths
     printf 'password = "%s"\nexits = ["musicbox=%s"]\ntun-addr = "%s"\ntransport = "udp"\npaths = %s\n' "$1" "$2" "$3" "$5"
     printf '\n[fec]\nenabled = %s\n\n[obfs]\nenabled = true\n\n[streams]\ntcp = true\nudp = false\n' "$4"
@@ -15048,7 +15118,7 @@ _ts_bridge_port() {
     echo "$p"
 }
 
-# 序列化一行原生订阅。节点 URI 不能保存网段和 FEC，同时输出可直接加载的 TOML。
+# 序列化一行原生订阅。节点 URI 不能保存 FEC，同时输出可直接加载的 TOML。
 # 不 source 配置，不将密码作为外部命令参数，也不把 TOML 放到 Nginx 目录。
 _ts_export() (
     umask 077
@@ -15071,7 +15141,8 @@ _ts_export() (
         [[ "$ep" == "$(_ts_endpoint "${ep%:*}" "${ep##*:}")" ]] || {
             _err "网关与客户端 $name 的参数缺失或不匹配，请检查公网端点、密钥和隧道地址"; return 1; }
     # Yamabiko 将 obfs=none 作为关闭。上游允许双方使用不同的发送前缀。
-    uri="tsubasa://$key@$ep?transport=udp&obfs=tls#Tsubasa-${ep//[\[\]]/}"
+    # ip 与上游 -link 的输出一致：带上分配的地址，导入链接时不会另挑一个被 peers 拒绝的地址。
+    uri="tsubasa://$key@$ep?transport=udp&obfs=tls&ip=$ip%2F$mask#Tsubasa-${ep//[\[\]]/}"
     [[ "$name" == default ]] || uri="${uri}-$name"
     stage=$(mktemp -d "$cdir/.export.XXXXXX") || return 1
     trap 'rm -rf -- "$stage"' EXIT
@@ -15351,7 +15422,7 @@ _ts_status() {
     range=$(_ts_listen_range) || range="?"
     cur=$(_ts_bin_version "$TS_HOME/$bin") || cur="未知"
     _info "$bin $cur，内部 UDP ${range/ /-}，$(grep '^fec = ' "$TS_CONF")"
-    [[ "$cur" == "$TS_VER" ]] || _warn "脚本内置版本为 $TS_VER，可执行 mb --tsubasa upgrade 原地升级"
+    _ts_rel_ge "$cur" "$TS_MIN_VER" || _warn "$cur 使用旧协议，新版客户端连不上。执行 mb --tsubasa upgrade 升级，两端须同时进行"
     if _ts_gateway_profile; then
         if _ts_peers_mode; then
             n=$(_ts_peer_names "$TS_PEERS" | grep -c .)
@@ -15359,7 +15430,7 @@ _ts_status() {
         else
             _info "旧版单客户端网关（/30），可执行 mb --tsubasa migrate 迁移为多客户端，原客户端无需改动"
         fi
-        _info "streams（TCP 按流传输）需 Yamabiko ≥ $TS_STREAMS_MIN，建议与服务端同为 $TS_VER"
+        _info "客户端 Yamabiko 建议同为 $cur。协议版本 $(_ts_bin_wire "$TS_HOME/$bin")，不同协议版本之间不能连接"
     fi
     if pid=$(_ts_pid); then
         _info "PID $pid，以下为本次运行的内存数据"
@@ -15442,7 +15513,7 @@ _ts_deploy() (
     dir=$(mktemp -d "${TS_HOME}.stage.XXXXXX") || return 1
     trap 'if [[ "$pending" == true ]]; then _ts_remove_files || _err "请检查残留服务 $TS_SVC"; fi; rm -rf -- "$dir"' EXIT
     trap 'exit 1' INT TERM HUP
-    _ts_download "$dir" "$bin" && _ts_profiles "$dir" "$mode" "$port" "$endpoint" "$target" "$fec" || {
+    _ts_download "$dir" "$bin" "$TS_PICK" && _ts_profiles "$dir" "$mode" "$port" "$endpoint" "$target" "$fec" || {
         _err "下载、校验、试运行或创建配置失败"; return 1; }
     mkdir -m 700 "$TS_HOME" || return 1
     pending=true
@@ -15453,7 +15524,7 @@ _ts_deploy() (
     fi
     pending=false
     _ts_allow_ports "${port%-*}" "${port#*-}"
-    _ok "Tsubasa $TS_VER 已安装并设为开机启动，VPS 监听 UDP $port，客户端连接 $endpoint"
+    _ok "Tsubasa $TS_PICK 已安装并设为开机启动，VPS 监听 UDP $port，客户端连接 $endpoint"
     _info "请确保商家 UDP 映射、安全组和主机防火墙已允许该端口。菜单 3 查看客户端配置。"
     if [[ "$mode" == tun ]]; then
         _ts_export || _warn "本地节点文件生成失败，可使用 mb --tsubasa sub 重试"
@@ -15501,7 +15572,8 @@ _ts_install() (
         [[ "$TS_PATHS" =~ ^[1-8]$ ]] || { _err "paths 请填 1–8"; return 1; }
     fi
     _ask_yes "关闭 FEC 以减少冗余流量和运算开销?（默认启用）" && fec=false
-    _info "将安装官方 $TS_VER 非商业授权版，按需安装依赖，启用独立服务。"
+    _ts_pick_version || return 1
+    _info "将安装官方 $TS_PICK 非商业授权版，按需安装依赖，启用独立服务。"
     [[ "$mode" != tun ]] || _warn "运行时将创建 mbts0、开启 IPv4 转发并添加 NAT 规则，正常停止时由上游撤回。"
     _ask_yes "确认安装?" || return 0
     _ts_deps "$mode" || { _err "依赖安装失败"; return 1; }
@@ -15520,28 +15592,33 @@ _ts_install() (
 #───────────────────────────────────────────────────────────────────────────────
 # 原地升级：先下载校验到暂存目录，再替换程序并重启；健康检查不过就换回旧程序。
 #───────────────────────────────────────────────────────────────────────────────
-_ts_upgrade_main() (
-    local bin cur dir running=false
+_ts_upgrade_main() (  # 目标版本
+    local want="$1" bin cur dir running=false
     _ts_owned || return 0
     bin=$(_ts_bin_name)
     cur=$(_ts_bin_version "$TS_HOME/$bin") || cur="未知"
-    if [[ "$cur" == "$TS_VER" ]]; then _info "$bin 已是 $TS_VER"; return 0; fi
+    if [[ "$cur" == "$want" ]]; then _info "$bin 已是 $want"; return 0; fi
+    if _ts_rel_ge "$cur" "$want"; then
+        _ask_yes "$bin 当前为 $cur，确认降级到 $want?" || return 0
+    fi
     dir=$(mktemp -d "${TS_HOME}.stage.XXXXXX") || return 1
     trap 'rm -rf -- "$dir"' EXIT
-    _ts_download "$dir" "$bin" || { _err "下载或校验失败，现有服务未改动"; return 1; }
+    _ts_download "$dir" "$bin" "$want" || { _err "下载或校验失败，现有服务未改动"; return 1; }
+    _ts_wire_confirm "$TS_HOME/$bin" "$dir/$bin" "所有客户端（路由器、电脑、手机）" || { _info "已取消，现有服务未改动"; return 0; }
     _ts_pid >/dev/null && running=true
     cp -p "$TS_HOME/$bin" "$TS_HOME/$bin.prev" &&
         install -m 755 "$dir/$bin" "$TS_HOME/$bin.new" &&
         mv -f "$TS_HOME/$bin.new" "$TS_HOME/$bin" || { _err "替换程序失败"; return 1; }
     if [[ "$running" != true ]]; then
         rm -f "$TS_HOME/$bin.prev"
-        _ok "$bin $cur → $TS_VER（服务原本未运行，保持停止）"; return 0
+        _ok "$bin $cur → $want（服务原本未运行，保持停止）"; return 0
     fi
     if _ts_start restart; then
+        _ok "$bin $cur → $want，服务运行正常"
+        if [[ "$(_ts_bin_wire "$TS_HOME/$bin.prev")" != "$(_ts_bin_wire "$TS_HOME/$bin")" ]]; then
+            _warn "现在请升级客户端：路由器执行 tsubasa-router update $want（脚本较旧时先重新下载），电脑换成 Yamabiko $want"
+        fi
         rm -f "$TS_HOME/$bin.prev"
-        _ok "$bin $cur → $TS_VER，服务运行正常"
-        [[ "$bin" != tsubasa-tun ]] ||
-            _info "请同步升级 Yamabiko（≥ $TS_STREAMS_MIN，建议 $TS_VER），否则 TCP 不走 streams，只按包传输"
         return 0
     fi
     _err "新版本未通过健康检查，换回 $cur"
@@ -15549,13 +15626,15 @@ _ts_upgrade_main() (
     return 1
 )
 
-_ts_upgrade() {
+_ts_upgrade() {  # [版本]
     local rc=0
     _ts_owned || [[ -x "$TSL_BIN" ]] || { _info "未安装 Tsubasa 或加固通道"; return 0; }
     _ts_arch >/dev/null || return 1
     _ts_deps relay || { _err "依赖安装失败"; return 1; }
-    _ts_upgrade_main || rc=1
-    _tsl_upgrade || rc=1
+    _ts_pick_version "${1:-}" || return 1
+    _info "目标版本 $TS_PICK"
+    _ts_upgrade_main "$TS_PICK" || rc=1
+    _tsl_upgrade "$TS_PICK" || rc=1
     return $rc
 }
 
@@ -15690,11 +15769,13 @@ _ts_client_show() {
 
 #───────────────────────────────────────────────────────────────────────────────
 # OpenWrt 路由器客户端：输出接入码，配合仓库内 router/tsubasa-openwrt.sh 使用。
-# 格式 mbrt1,<端点>,<隧道地址/24>,<密钥>,<fec>,<paths>。精简固件未必带 base64，所以用纯文本。
+# 格式 mbrt2,<端点>,<隧道地址/24>,<密钥>,<fec>,<paths>,<服务端版本>。路由器据此安装同版本的 Yamabiko，
+# 两端协议必然一致。精简固件未必带 base64，所以用纯文本。
 # 路由器必须独占一个客户端：同一密钥在两台设备上同时使用会互相顶替隧道地址。
 #───────────────────────────────────────────────────────────────────────────────
 _ts_router_code() {  # 客户端名
-    local name="$1" cfg key ep addr paths fec
+    local name="$1" cfg key ep addr paths fec rel
+    rel=$(_ts_bin_version "$TS_HOME/tsubasa-tun") && _ts_rel_ge "$rel" "$TS_MIN_VER" || return 1
     cfg="$(_ts_client_dir "$name")/yamabiko.toml"
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
     key=$(sed -n 's/^password = "\([0-9a-f]\{64\}\)"$/\1/p' "$cfg")
@@ -15704,12 +15785,14 @@ _ts_router_code() {  # 客户端名
     fec=$(sed -n 's/^fec = \(true\|false\)$/\1/p' "$TS_CONF")
     [[ -n "$key" && "$key" == "$(_ts_client_key "$name")" && "$ep" == *:* && "$ep" != *,* &&
        -n "$addr" && -n "$paths" && -n "$fec" ]] || return 1
-    printf 'mbrt1,%s,%s,%s,%s,%s\n' "$ep" "$addr" "$key" "$fec" "$paths"
+    printf 'mbrt2,%s,%s,%s,%s,%s,%s\n' "$ep" "$addr" "$key" "$fec" "$paths" "$rel"
 }
 
 _ts_router() {  # [客户端名]
     local name="${1:-router}" code
     _ts_need_peers || return 1
+    _ts_rel_ge "$(_ts_bin_version "$TS_HOME/tsubasa-tun")" "$TS_MIN_VER" || {
+        _err "网关还是旧协议版本，请先执行 mb --tsubasa upgrade"; return 1; }
     _ts_valid_name "$name" || { _err "名称无效"; return 1; }
     [[ "$name" != default ]] || {
         _err "default 留给电脑使用。请为路由器单独建一个客户端，例如 mb --tsubasa router"; return 1; }
@@ -15765,7 +15848,7 @@ _ts_action() {
         check) _ts_check; return $? ;;
         install) _ts_install; return $? ;;
         status) _ts_status; return $? ;;
-        upgrade) _ts_upgrade; return $? ;;
+        upgrade) _ts_upgrade "${2:-}"; return $? ;;
     esac
     _ts_owned || { _err "找不到由 musicbox 管理的完整 Tsubasa 服务"; return 1; }
     case "$1" in
@@ -15805,8 +15888,8 @@ tsubasa_menu() {
         _header
         cur=""
         _ts_owned && cur=$(_ts_bin_version "$TS_HOME/$(_ts_bin_name)" 2>/dev/null)
-        _info "Tsubasa $TS_VER · 独立服务 · 订阅仅适用于 Yamabiko 网关${cur:+ · 已安装 $cur}"
-        [[ -z "$cur" || "$cur" == "$TS_VER" ]] || _warn "已安装版本低于脚本内置版本，选 15 原地升级"
+        _info "Tsubasa · 独立服务 · 订阅仅适用于 Yamabiko 网关${cur:+ · 已安装 $cur}"
+        [[ -z "$cur" ]] || _ts_rel_ge "$cur" "$TS_MIN_VER" || _warn "$cur 使用旧协议，新版客户端连不上，选 15 升级"
         _item 1 "检测架构、资源和网关权限"
         _item 2 "安装 Tsubasa（Yamabiko 网关 / 单 UDP 转发）"
         _item 3 "查看客户端配置"
@@ -15821,7 +15904,7 @@ tsubasa_menu() {
         _item 12 "撤销 Yamabiko 订阅链接"
         _item 13 "从 Clash 移除本机入口"
         _item 14 "仅导出本地 Yamabiko 文件"
-        _item 15 "原地升级到 $TS_VER（含加固通道，失败自动回退）"
+        _item 15 "升级到最新版（含加固通道，失败自动回退）"
         _item 16 "旧版单客户端网关迁移为多客户端"
         _item 17 "网关客户端管理（添加 / 移除 / 单独发布）"
         _item 0 "返回"
@@ -15970,13 +16053,13 @@ _tsl_service_remove() {  # 服务名
 }
 
 # 落地端与中转端共用一份 tsubasa-tun。已有其他版本时保持不动，由升级流程统一替换。
-_tsl_ensure_bin() (
+_tsl_ensure_bin() (  # 版本
     local dir
     [[ -x "$TSL_BIN" ]] && _ts_bin_version "$TSL_BIN" >/dev/null && return 0
     install -d -m 700 "$TSL_HOME" "$TSL_HOME/bin" "$TSL_HOME/logs" || return 1
     dir=$(mktemp -d "$TSL_HOME/.stage.XXXXXX") || return 1
     trap 'rm -rf -- "$dir"' EXIT
-    _ts_download "$dir" tsubasa-tun &&
+    _ts_download "$dir" tsubasa-tun "$1" &&
         install -m 755 "$dir/tsubasa-tun" "$TSL_BIN.new" && mv -f "$TSL_BIN.new" "$TSL_BIN"
 )
 
@@ -15995,19 +16078,22 @@ _tsl_pick_subnet() {
 
 # 接入码：mbtl1:<base64>，内容为 key=value 行。含密钥，只在终端显示。
 _tsl_code() {  # 中转名
-    local name="$1" key ip ep prefix fec
+    local name="$1" key ip ep prefix fec rel wire
+    rel=$(_ts_bin_version "$TSL_BIN") && wire=$(_ts_bin_wire "$TSL_BIN") && [[ -n "$wire" ]] || return 1
     key=$(_ts_peer_get "$TSL_PEERS" "$name" password)
     ip=$(_ts_peer_get "$TSL_PEERS" "$name" ip)
     ep=$(sed -n 's/^# musicbox-endpoint = \(.*\)$/\1/p' "$TSL_CONF")
     prefix=$(_tsl_server_prefix)
     fec=$(sed -n 's/^fec = \(true\|false\)$/\1/p' "$TSL_CONF")
     [[ "$key" =~ ^[0-9a-f]{64}$ && -n "$ip" && "$ep" == *:* && -n "$prefix" && -n "$fec" ]] || return 1
-    printf 'mbtl1:%s\n' "$(printf 'v=1\nserver=%s\naddr=%s/24\npeer=%s.1\nkey=%s\nfec=%s\n' \
-        "$ep" "$ip" "$prefix" "$key" "$fec" | base64 | tr -d '\n')"
+    printf 'mbtl1:%s\n' "$(printf 'v=1\nserver=%s\naddr=%s/24\npeer=%s.1\nkey=%s\nfec=%s\nrel=%s\nwire=%s\n' \
+        "$ep" "$ip" "$prefix" "$key" "$fec" "$rel" "$wire" | base64 | tr -d '\n')"
 }
 
 _tsl_print_code() {  # 中转名
     local code
+    _ts_rel_ge "$(_ts_bin_version "$TSL_BIN")" "$TS_MIN_VER" || {
+        _err "落地端还是旧协议版本，请先执行 mb --tslink upgrade"; return 1; }
     code=$(_tsl_code "$1") || { _err "无法生成 $1 的接入码"; return 1; }
     _info "在中转机 $1 上执行 mb --tslink join，按提示粘贴下面的接入码（含密钥，请私下传递）："
     printf '\n  %s\n\n' "$code" >&2
@@ -16043,7 +16129,8 @@ _tsl_server_install() (
     endpoint=$(_ts_endpoint "$host" "$public") || { _err "公网地址或端口无效"; return 1; }
     _ts_port_free "$TS_P1" "$TS_P2" || return 1
     prefix=$(_tsl_pick_subnet) || { _err "找不到空闲的 10.233.64–127 网段"; return 1; }
-    _tsl_ensure_bin || { _err "下载、校验或试运行 tsubasa-tun 失败"; return 1; }
+    [[ -x "$TSL_BIN" ]] || _ts_pick_version || return 1
+    _tsl_ensure_bin "$TS_PICK" || { _err "下载、校验或试运行 tsubasa-tun 失败"; return 1; }
     key=$(openssl rand -hex 32) && [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
     dir=$(mktemp -d "$TSL_HOME/.stage.XXXXXX") || return 1
     trap 'if [[ "$ok" != true ]]; then _tsl_service_remove "$TSL_SVC" >/dev/null 2>&1; rm -f "$TSL_CONF" "$TSL_PEERS"; fi; rm -rf -- "$dir"' EXIT
@@ -16142,7 +16229,7 @@ _tsl_probe() {  # 内网IP
 }
 
 _tsl_join() (
-    local code="${1:-}" alias="${2:-}" raw k v ver="" server="" addr="" peer="" key="" fec="" prefix ip paths d svc dir ok=false
+    local code="${1:-}" alias="${2:-}" raw k v ver="" server="" addr="" peer="" key="" fec="" rel="" wire="" prefix ip paths d svc dir ok=false
     if [[ -z "$alias" ]]; then
         read -rp "  给这台落地机起个别名（小写字母或数字，≤10 位，如 jp）: " alias || return 1
     fi
@@ -16159,11 +16246,18 @@ _tsl_join() (
         case "$k" in
             v) ver="$v" ;; server) server="$v" ;; addr) addr="$v" ;;
             peer) peer="$v" ;; key) key="$v" ;; fec) fec="$v" ;;
+            rel) rel="$v" ;; wire) wire="$v" ;;
         esac
     done <<<"$raw"
     [[ "$ver" == 1 && "$key" =~ ^[0-9a-f]{64}$ && ( "$fec" == true || "$fec" == false ) &&
        "$addr" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.([0-9]{1,3})/24$ ]] || { _err "接入码内容无效"; return 1; }
     prefix="${BASH_REMATCH[1]}"; ip="$prefix.${BASH_REMATCH[2]}"
+    _ts_rel_ge "$rel" "$TS_MIN_VER" && [[ "$wire" =~ ^[0-9]+$ ]] || {
+        _err "接入码来自旧版落地端。请在落地机更新 musicbox 并执行 mb --tslink upgrade，再重新显示接入码"; return 1; }
+    # 所有通道共用一份程序，协议须与落地机一致
+    if [[ -x "$TSL_BIN" && "$(_ts_bin_wire "$TSL_BIN")" != "$wire" ]]; then
+        _err "本机加固通道为 $(_ts_bin_version "$TSL_BIN")，与落地机 $rel 协议不同。请先把较旧的一端用 mb --tslink upgrade 升级"; return 1
+    fi
     _is_valid_ipv4 "$ip" && [[ "$peer" == "$prefix.1" && "$ip" != "$peer" ]] || { _err "接入码中的隧道地址无效"; return 1; }
     _realm_parse_remote "$server" && server=$(_ts_endpoint "$REALM_PARSE_HOST" "$REALM_PARSE_PORT") || {
         _err "接入码中的落地机地址无效"; return 1; }
@@ -16178,7 +16272,7 @@ _tsl_join() (
     paths="${paths:-2}"
     [[ "$paths" =~ ^[1-8]$ ]] || { _err "paths 请填 1–8"; return 1; }
     _ts_deps relay || { _err "依赖安装失败"; return 1; }
-    _tsl_ensure_bin || { _err "下载、校验或试运行 tsubasa-tun 失败"; return 1; }
+    _tsl_ensure_bin "$rel" || { _err "下载、校验或试运行 tsubasa-tun 失败"; return 1; }
     install -d -m 700 "$TSL_HOME/links" || return 1
     dir=$(mktemp -d "$TSL_HOME/.stage.XXXXXX") || return 1
     trap 'if [[ "$ok" != true ]]; then _tsl_service_remove "$svc" >/dev/null 2>&1; rm -rf -- "$d"; fi; rm -rf -- "$dir"' EXIT
@@ -16238,8 +16332,8 @@ _tsl_status() {
     local cur n
     cur=$(_ts_bin_version "$TSL_BIN" 2>/dev/null) || cur=""
     [[ -n "$cur" ]] || { _info "未安装加固通道"; return 0; }
-    _info "tsubasa-tun $cur（脚本内置 $TS_VER）"
-    [[ "$cur" == "$TS_VER" ]] || _warn "可执行 mb --tsubasa upgrade 原地升级"
+    _info "tsubasa-tun $cur（协议版本 $(_ts_bin_wire "$TSL_BIN")）"
+    _ts_rel_ge "$cur" "$TS_MIN_VER" || _warn "$cur 使用旧协议。落地端与中转端请同时执行 mb --tslink upgrade"
     if _tsl_server_owned; then
         n=$(_ts_peer_names "$TSL_PEERS" | grep -c .)
         _info "落地端：UDP $(_ts_listen_range "$TSL_CONF" | tr ' ' '-')，网段 $(_tsl_server_prefix).0/24，$n 台中转机"
@@ -16259,15 +16353,20 @@ _tsl_all_services() {  # 输出 "服务名 网卡 首端口"
     done < <(_tsl_links)
 }
 
-_tsl_upgrade() (
-    local cur dir s dev port item broken=false
+_tsl_upgrade() (  # 目标版本
+    local want="$1" cur dir s dev port item broken=false
     local -a live=()
     [[ -x "$TSL_BIN" ]] || return 0
     cur=$(_ts_bin_version "$TSL_BIN") || cur="未知"
-    if [[ "$cur" == "$TS_VER" ]]; then _info "加固通道已是 $TS_VER"; return 0; fi
+    if [[ "$cur" == "$want" ]]; then _info "加固通道已是 $want"; return 0; fi
+    if _ts_rel_ge "$cur" "$want"; then
+        _ask_yes "加固通道当前为 $cur，确认降级到 $want?" || return 0
+    fi
     dir=$(mktemp -d "$TSL_HOME/.stage.XXXXXX") || return 1
     trap 'rm -rf -- "$dir"' EXIT
-    _ts_download "$dir" tsubasa-tun || { _err "下载或校验失败，加固通道未改动"; return 1; }
+    _ts_download "$dir" tsubasa-tun "$want" || { _err "下载或校验失败，加固通道未改动"; return 1; }
+    _ts_wire_confirm "$TSL_BIN" "$dir/tsubasa-tun" "加固通道的另一端（落地机或中转机）" || {
+        _info "已取消，加固通道未改动"; return 0; }
     while read -r s dev port; do
         _tsl_pid "$s" >/dev/null && live+=("$s $dev $port")
     done < <(_tsl_all_services)
@@ -16287,8 +16386,8 @@ _tsl_upgrade() (
         return 1
     fi
     rm -f "$TSL_BIN.prev"
-    _ok "加固通道 $cur → $TS_VER（${#live[@]} 个服务已重启）"
-    _info "落地端与中转端须同为 300.xx 或都 ≥ $TS_STREAMS_MIN；请把其他机器上的 musicbox 也升级。"
+    _ok "加固通道 $cur → $want（${#live[@]} 个服务已重启）"
+    _info "请在通道另一端的机器上也执行 mb --tslink upgrade $want，两端版本一致效果最好"
 )
 
 _tsl_uninstall_all() {
@@ -18669,10 +18768,10 @@ case "${1:-}" in
         check_root
         case "${2:-menu}" in
             menu) tsubasa_menu ;;
-            check|status|sub-off|upgrade|migrate|clients) _ts_action "$2" ;;
-            export|publish|unpublish|client|client-add|client-del|router) _ts_action "$2" "${3:-}" ;;
+            check|status|sub-off|migrate|clients) _ts_action "$2" ;;
+            upgrade|export|publish|unpublish|client|client-add|client-del|router) _ts_action "$2" "${3:-}" ;;
             sub) _ts_action sub "${3:-}" ;;
-            *) _err "用法: $0 --tsubasa [check|status|upgrade|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
+            *) _err "用法: $0 --tsubasa [check|status|upgrade [版本]|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
         esac
         exit $? ;;
     --tslink)
@@ -18685,8 +18784,8 @@ case "${1:-}" in
             code) _tsl_relay_show_code "${3:-}" ;;
             join) _tsl_join "" "${3:-}" ;;
             unlink) _tsl_unlink "${3:-}" ;;
-            upgrade) _ts_upgrade ;;
-            *) _err "用法: $0 --tslink [status|server|add 中转名|code 中转名|join [别名]|unlink 别名|upgrade]"; exit 1 ;;
+            upgrade) _ts_upgrade "${3:-}" ;;
+            *) _err "用法: $0 --tslink [status|server|add 中转名|code 中转名|join [别名]|unlink 别名|upgrade [版本]]"; exit 1 ;;
         esac
         exit $? ;;
     --realm-restart)
@@ -18736,7 +18835,7 @@ case "${1:-}" in
   --tsubasa sub-off         从 Clash 移除本机 SOCKS5
   --tsubasa publish [名称]  开启或查看某客户端的专用 Yamabiko HTTPS 订阅（默认 default）
   --tsubasa unpublish [名称] 撤销该客户端的专用 Yamabiko 链接
-  --tsubasa upgrade         原地升级 Tsubasa 与加固通道到内置版本，失败自动回退
+  --tsubasa upgrade [版本]  原地升级 Tsubasa 与加固通道，默认最新版，失败自动回退。协议换代时先提示
   --tsubasa migrate         旧版单客户端网关迁移为多客户端（原客户端配置不变）
   --tsubasa clients         列出网关客户端
   --tsubasa client-add 名称 / client-del 名称

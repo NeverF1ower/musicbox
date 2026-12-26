@@ -18,8 +18,12 @@ key=$(printf 'c%.0s' {1..64})
 printf '%s\nfec = true\npeers = "%s"\n' "$TS_MARK" "$TS_PEERS" >"$TS_CONF"
 _ts_peer_block router "$key" 10.233.53.3 >"$TS_PEERS"
 _ts_client_toml "$key" "[2001:db8::1]:15300" 10.233.53.3/24 true 3 >"$TS_HOME/clients/router/yamabiko.toml"
+_ts_router_code router >/dev/null && fail "code issued without an installed server"
+fake_tun() { printf '#!/bin/sh\necho "tsubasa-tun %s (wire protocol %s; go1.27.5 linux/amd64; fec gfni512)"\n' "$1" "$2" >"$TS_HOME/tsubasa-tun"; chmod 755 "$TS_HOME/tsubasa-tun"; }
+fake_tun 300.07 1; _ts_router_code router >/dev/null && fail "code issued for a server of the old protocol"
+fake_tun 314.02 2
 code=$(_ts_router_code router) || fail "code generation"
-[[ "$code" == "mbrt1,[2001:db8::1]:15300,10.233.53.3/24,$key,true,3" ]] || fail "code content: $code"
+[[ "$code" == "mbrt2,[2001:db8::1]:15300,10.233.53.3/24,$key,true,3,314.02" ]] || fail "code content: $code"
 _ts_router_code nobody >/dev/null && fail "code for unknown client"
 _ts_peer_block router "${key/c/d}" 10.233.53.3 >"$TS_PEERS"
 _ts_router_code router >/dev/null && fail "code issued although the key no longer matches the server"
@@ -38,10 +42,10 @@ TR_TEST_SOURCE=1; TR_TEST_ROOT="$1"; code="$2"; script="$3"
 . "$script"
 die() { echo "not ok - $*" >&2; exit 1; }
 parse_code "$code" || die "valid code refused"
-[ "$C_SERVER" = "[2001:db8::1]:15300" ] && [ "$C_ADDR" = 10.233.53.3/24 ] && [ "$C_PATHS" = 3 ] || die "parsed fields"
-for bad in "" x "mbrt1,a:1" "$code,extra" "$(echo "$code" | sed 's/,true,/,yes,/')" \
+[ "$C_SERVER" = "[2001:db8::1]:15300" ] && [ "$C_ADDR" = 10.233.53.3/24 ] && [ "$C_PATHS" = 3 ] && [ "$C_VER" = 314.02 ] || die "parsed fields"
+for bad in "" x "mbrt2,a:1" "$(echo "$code" | sed "s/^mbrt2/mbrt1/;s/,314.02$//")" "$(echo "$code" | sed "s/314.02$/300.07/")" "$code,extra" "$(echo "$code" | sed 's/,true,/,yes,/')" \
     "$(echo "$code" | sed 's/:15300/:70000/')" "$(echo "$code" | sed 's/2001:db8::1/$(id)/')" \
-    "$(echo "$code" | sed 's/,3$/,9/')" "$(echo "$code" | sed 's/cccc,/ccc,/')"; do
+    "$(echo "$code" | sed 's/,3,314/,9,314/')" "$(echo "$code" | sed 's/cccc,/ccc,/')"; do
     parse_code "$bad" 2>/dev/null && die "bad code accepted: $bad"
 done
 parse_code "$(echo "$code" | sed 's/\[2001:db8::1\]/vps.example.org/')" || die "domain endpoint refused"

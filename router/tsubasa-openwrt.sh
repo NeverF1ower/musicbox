@@ -12,10 +12,14 @@
 #  • OpenClash 侧只新增一个独立的覆写模块，不修改订阅、已有模块和自定义脚本
 #═══════════════════════════════════════════════════════════════════════════════
 
-YB_VER="301.01"
-YB_SHA_AMD64="e704a4a0efd5deaefc78bfa07a96b0a82385dc956b71562e9b429457c824a298"
-YB_SHA_ARM64="befe014d1e7db1bb7b51e5b173298b7f0f960edbdde643832fd2836224eb4261"
-YB_URL="https://github.com/AFK-in-RL/yamabiko/releases/download"
+# 安装时使用与服务端相同的版本（写在接入码里），update 默认取最新版。
+# YB_VER 是核对过的基准版本，校验值内置；其他版本的校验值取自官方 SHA256SUMS 文件。
+YB_VER="312.25"
+YB_SHA_AMD64="0a64c63fb0a39f3111e9b1ee84e5338de01bac38f0a60cdf50968acb76a1a875"
+YB_SHA_ARM64="6e996da028a6dc513ecb57e3a0df61e8ddeddce0f38eb9d46e0c08c161a317e3"
+YB_MIN="310.29"
+YB_REPO="https://github.com/AFK-in-RL/yamabiko"
+YB_RAW="https://raw.githubusercontent.com/AFK-in-RL/yamabiko/main"
 
 # R 仅供测试使用，正常为空
 R="${TR_TEST_ROOT:-}"
@@ -56,6 +60,14 @@ is_port() {
     [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
+# 上游版本号形如 312.25
+is_rel() { printf '%s\n' "$1" | grep -Eq '^[1-9][0-9]{2,3}\.[0-9]{2,3}$'; }
+
+rel_ge() {  # a >= b
+    is_rel "$1" && is_rel "$2" || return 1
+    awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, "."); exit !(x[1] * 1000 + x[2] >= y[1] * 1000 + y[2]) }'
+}
+
 setting() {  # 键 默认值。不 source 配置文件
     _v=$(sed -n "s/^$1=//p" "$SETTINGS" 2>/dev/null | head -n 1)
     printf '%s\n' "${_v:-$2}"
@@ -70,17 +82,22 @@ need_installed() { installed || { err "尚未安装，请先执行 install"; ret
 need_root() { [ "$(id -u)" = 0 ] || { err "请用 root 运行"; exit 1; }; }
 
 #── 接入码 ───────────────────────────────────────────────────────────────────
-# mbrt1,<服务器:端口>,<隧道地址/24>,<密钥>,<fec>,<paths>
+# mbrt2,<服务器:端口>,<隧道地址/24>,<密钥>,<fec>,<paths>,<服务端版本>
 # 不用 base64：精简固件未必带解码工具。
 parse_code() {
     _c=$(printf '%s' "$1" | tr -d ' \r\n\t')
-    case "$_c" in mbrt1,*) ;; *) err "接入码格式不对，应以 mbrt1, 开头"; return 1 ;; esac
-    [ "$(printf '%s' "$_c" | tr -cd ',' | wc -c)" -eq 5 ] || { err "接入码不完整"; return 1; }
+    case "$_c" in
+        mbrt2,*) ;;
+        mbrt1,*) err "这是旧版接入码。请在 VPS 上更新 musicbox，执行 mb --tsubasa upgrade，再用 mb --tsubasa router 重新获取"; return 1 ;;
+        *) err "接入码格式不对，应以 mbrt2, 开头"; return 1 ;;
+    esac
+    [ "$(printf '%s' "$_c" | tr -cd ',' | wc -c)" -eq 6 ] || { err "接入码不完整"; return 1; }
     C_SERVER=$(printf '%s' "$_c" | cut -d, -f2)
     C_ADDR=$(printf '%s' "$_c" | cut -d, -f3)
     C_KEY=$(printf '%s' "$_c" | cut -d, -f4)
     C_FEC=$(printf '%s' "$_c" | cut -d, -f5)
     C_PATHS=$(printf '%s' "$_c" | cut -d, -f6)
+    C_VER=$(printf '%s' "$_c" | cut -d, -f7)
     printf '%s\n' "$C_KEY" | grep -Eq '^[0-9a-f]{64}$' || { err "接入码中的密钥无效"; return 1; }
     printf '%s\n' "$C_ADDR" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}/24$' || { err "接入码中的隧道地址无效"; return 1; }
     printf '%s\n' "$C_SERVER" | grep -Eq '^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[0-9]+$' || {
@@ -88,6 +105,7 @@ parse_code() {
     is_port "${C_SERVER##*:}" || { err "接入码中的端口无效"; return 1; }
     case "$C_FEC" in true|false) ;; *) err "接入码中的 FEC 无效"; return 1 ;; esac
     case "$C_PATHS" in [1-8]) ;; *) err "接入码中的 paths 无效"; return 1 ;; esac
+    rel_ge "$C_VER" "$YB_MIN" || { err "接入码中的服务端版本无效"; return 1; }
 }
 
 write_conf() {  # 目标文件 SOCKS端口
@@ -130,34 +148,67 @@ domain_is_fake() {
 #── 下载 ─────────────────────────────────────────────────────────────────────
 arch_info() {
     case "$(uname -m)" in
-        x86_64)  A=amd64; SHA=$YB_SHA_AMD64 ;;
-        aarch64) A=arm64; SHA=$YB_SHA_ARM64 ;;
+        x86_64)  A=amd64 ;;
+        aarch64) A=arm64 ;;
         *) err "上游只提供 x86_64 和 aarch64 程序，本机为 $(uname -m)"; return 1 ;;
     esac
 }
 
 bin_version() { "${1:-$BIN}" -version 2>/dev/null | awk 'NR==1 {print $2}'; }
 
+# 线协议版本。不同则两端完全不能连接。
+bin_wire() { "${1:-$BIN}" -version 2>/dev/null | sed -n '1s/.*(wire protocol \([0-9][0-9]*\);.*/\1/p'; }
+
+need_curl() {
+    has curl || { err "缺少 curl，请先执行 opkg update && opkg install curl ca-bundle（新版固件用 apk add）"; return 1; }
+}
+
+# 直接从 GitHub 取小文件；不通且隧道可用时改经隧道取。校验值绝不经 TR_MIRROR，否则镜像可以同时伪造两者。
+fetch_direct() {  # curl 参数...
+    curl -fsSL --connect-timeout 10 -m 30 "$@" 2>/dev/null && return 0
+    [ -x "$BIN" ] && listening "$(socks_port)" || return 1
+    curl -fsSL --connect-timeout 10 -m 30 --socks5-hostname "127.0.0.1:$(socks_port)" "$@" 2>/dev/null
+}
+
+latest_rel() {
+    _l=$(fetch_direct -I -o /dev/null -w '%{url_effective}\n' "$YB_REPO/releases/latest" | tail -n 1)
+    _l=${_l##*/tag/v}
+    is_rel "$_l" || _l=$(fetch_direct "$YB_RAW/CHANGELOG.md" |
+        sed -n 's/^## \([0-9][0-9]*\.[0-9][0-9]*\) .*$/\1/p' | head -n 1)
+    is_rel "$_l" && printf '%s\n' "$_l"
+}
+
+want_sha() {  # 版本 架构 包名
+    case "$1/$2" in
+        "$YB_VER/amd64") printf '%s\n' "$YB_SHA_AMD64"; return 0 ;;
+        "$YB_VER/arm64") printf '%s\n' "$YB_SHA_ARM64"; return 0 ;;
+    esac
+    _s=$(fetch_direct "$YB_REPO/releases/download/v$1/SHA256SUMS-$1" |
+        awk -v f="$3.tar.gz" '{n = $2; sub(/^\*/, "", n)} n == f {print $1}')
+    printf '%s\n' "$_s" | grep -Eq '^[0-9a-f]{64}$' && printf '%s\n' "$_s"
+}
+
 # 下载、核对 SHA-256 并试运行，成功后程序在 $1/yamabiko。TR_MIRROR 可指定 GitHub 加速前缀，
-# TR_FILE 可指定手动下载好的压缩包；两者都会核对 SHA-256，镜像被篡改也不会安装。
-fetch_bin() {
-    _d="$1"; arch_info || return 1
-    _n="yamabiko-$YB_VER-linux-$A"
+# TR_FILE 可指定手动下载好的压缩包；两者都会核对官方 SHA-256。
+fetch_bin() {  # 目录 版本
+    _d="$1"; _v="$2"; arch_info && need_curl || return 1
+    _n="yamabiko-$_v-linux-$A"
+    SHA=$(want_sha "$_v" "$A" "$_n") || {
+        err "取不到 $_v 的官方校验值，请检查能否访问 GitHub"; return 1; }
     if [ -n "${TR_FILE:-}" ]; then
         cp "$TR_FILE" "$_d/y.tgz" || { err "读取 $TR_FILE 失败"; return 1; }
     else
-        has curl || { err "缺少 curl，请先执行 opkg update && opkg install curl ca-bundle（新版固件用 apk add）"; return 1; }
         info "下载 $_n"
         curl -fL --retry 2 --connect-timeout 15 -m 600 -sS -o "$_d/y.tgz" \
-            "${TR_MIRROR:-}$YB_URL/v$YB_VER/$_n.tar.gz" || {
+            "${TR_MIRROR:-}$YB_REPO/releases/download/v$_v/$_n.tar.gz" || {
             err "下载失败。可设置 TR_MIRROR=<加速前缀> 重试，或手动下载 $_n.tar.gz 后用 TR_FILE=<路径> 安装"
             return 1; }
     fi
-    [ "$(sha256sum "$_d/y.tgz" | awk '{print $1}')" = "$SHA" ] || { err "SHA-256 不符，已放弃安装"; return 1; }
+    [ "$(sha256sum "$_d/y.tgz" | awk '{print $1}')" = "$SHA" ] || { err "SHA-256 不符，已放弃（需要的是 $_n.tar.gz）"; return 1; }
     tar xzf "$_d/y.tgz" -C "$_d" "$_n/yamabiko" 2>/dev/null || { err "解压失败，请检查 /tmp 剩余空间"; return 1; }
     mv "$_d/$_n/yamabiko" "$_d/yamabiko" && chmod 755 "$_d/yamabiko" || return 1
     rm -rf "${_d:?}/y.tgz" "${_d:?}/$_n"
-    [ "$(bin_version "$_d/yamabiko")" = "$YB_VER" ] || { err "程序无法在本机运行"; return 1; }
+    [ "$(bin_version "$_d/yamabiko")" = "$_v" ] || { err "程序无法在本机运行"; return 1; }
 }
 
 room_for() {  # 需要的 KB
@@ -367,7 +418,7 @@ do_install() {
     _t=$(mktemp -d "$R/tmp/$NAME.XXXXXX") || return 1
     # shellcheck disable=SC2064  # 立即展开临时目录
     trap "rm -rf '$_t'" EXIT INT TERM
-    fetch_bin "$_t" || return 1
+    fetch_bin "$_t" "$C_VER" || return 1
     if [ "$_re" = yes ]; then
         mkdir "$_t/old" && cp -p "$BIN" "$_t/old/yamabiko" && cp -p "$CONF" "$_t/old/yamabiko.toml" &&
             cp -p "$SETTINGS" "$_t/old/settings" && cp -p "$INIT" "$_t/old/init" || return 1
@@ -393,7 +444,7 @@ do_install() {
         err "yamabiko 没有正常启动，正在回退"; do_logs >&2; rollback_install "$_t" "$_re"; return 1
     fi
     cron_set on
-    ok "yamabiko $YB_VER 已运行：127.0.0.1:$_p → $C_SERVER，开机自启，看门狗每 2 分钟检查一次"
+    ok "yamabiko $C_VER 已运行（与服务端同版本）：127.0.0.1:$_p → $C_SERVER，开机自启，看门狗每 2 分钟检查一次"
 
     if probe_wait 25; then
         ok "隧道已连通"
@@ -415,25 +466,41 @@ do_install() {
     info "以后用 $NAME 命令管理（status / test / logs / update / uninstall）"
 }
 
-do_update() {
-    need_root; need_installed || return 1
+do_update() {  # [版本]，默认最新版
+    need_root; need_installed && need_curl || return 1
     _cur=$(bin_version)
     # 从新下载的脚本执行时，顺便更新已安装的脚本
     if [ -f "$0" ] && ! cmp -s "$0" "$SELF"; then cp "$0" "$SELF" && chmod 755 "$SELF"; fi
-    if [ "$_cur" = "$YB_VER" ]; then
-        info "yamabiko 已是 $YB_VER。要更新到更新的版本，请先重新下载本脚本"; return 0
+    _want="${1:-}"; _want=${_want#v}
+    if [ -n "$_want" ]; then
+        rel_ge "$_want" "$YB_MIN" || { err "版本号应形如 $YB_VER，最低 $YB_MIN"; return 1; }
+    else
+        _want=$(latest_rel) || { warn "查询不到最新版，使用内置的 $YB_VER"; _want=$YB_VER; }
+        if [ "$_cur" != "$_want" ] && rel_ge "$_cur" "$_want"; then _want=$_cur; fi
     fi
+    if [ "$_cur" = "$_want" ]; then info "yamabiko 已是 $_cur"; return 0; fi
     room_for 18000 || return 1
     _t=$(mktemp -d "$R/tmp/$NAME.XXXXXX") || return 1
     # shellcheck disable=SC2064
     trap "rm -rf '$_t'" EXIT INT TERM
-    fetch_bin "$_t" || { info "现有服务未改动"; return 1; }
+    fetch_bin "$_t" "$_want" || { info "现有服务未改动"; return 1; }
     # 更新前本来就不通，则更新后不通不算新版本的问题
     _was=no; probe && _was=yes
+    if [ "$(bin_wire)" != "$(bin_wire "$_t/yamabiko")" ] && [ "$_was" = yes ]; then
+        err "$_want 换了新协议，而现在的隧道是通的，说明 VPS 仍是旧协议。现在更新会断线，已取消"
+        info "请先在 VPS 上执行 mb --tsubasa upgrade（隧道会断开），再回来执行本命令"
+        return 1
+    fi
     cp -p "$BIN" "$_t/prev" && cp "$_t/yamabiko" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN" || return 1
     "$INIT" restart
     if wait_listen && { [ "$_was" = no ] || probe_wait 25; }; then
-        ok "yamabiko $_cur → $YB_VER"; return 0
+        rm -f "$STATE"
+        ok "yamabiko $_cur → $_want"
+        if [ "$_was" = no ]; then
+            if probe_wait 25; then ok "隧道已恢复连通"
+            else warn "更新后仍不通。请确认 VPS 上的 Tsubasa 也是同一代版本（mb --tsubasa status）"; fi
+        fi
+        return 0
     fi
     err "新版本未通过检查，换回 $_cur"
     cp "$_t/prev" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN" && "$INIT" restart
@@ -463,6 +530,7 @@ do_test() {
     fi
     err "经 127.0.0.1:$(socks_port) 无法访问外网"
     listening "$(socks_port)" || info "SOCKS5 端口没有监听，执行 $NAME restart 后再试"
+    info "如果 VPS 刚升级过 Tsubasa，可能换了新协议，执行 $NAME update 试试"
     if _dom=$(conf_domain) && domain_is_fake "$_dom"; then
         warn "$_dom 被解析成了 fake-ip，请执行 $NAME openclash，或把它加入 OpenClash 的 fake-ip-filter"
     fi
@@ -471,7 +539,7 @@ do_test() {
 
 do_status() {
     need_installed || return 1
-    info "yamabiko $(bin_version)（脚本内置 $YB_VER），SOCKS5 127.0.0.1:$(socks_port)，服务器 $(conf_server)"
+    info "yamabiko $(bin_version)（协议版本 $(bin_wire)），SOCKS5 127.0.0.1:$(socks_port)，服务器 $(conf_server)"
     if [ -f "$ETC/stopped" ]; then warn "已手动停止"
     elif listening "$(socks_port)"; then ok "进程正在运行"
     else err "进程没有运行"; fi
@@ -497,7 +565,7 @@ usage() {
     cat >&2 <<EOF
 用法: $NAME <命令>
   install [接入码]     安装，或用新接入码覆盖（接入码在 VPS 上用 mb --tsubasa router 获取）
-  update               更新 yamabiko 到脚本内置版本，失败自动换回
+  update [版本]        更新 yamabiko，默认最新版，失败自动换回；VPS 仍是旧协议时会拦住
   openclash [策略组]   接入 OpenClash；不写策略组则加入所有手动选择组
   openclash-off        从 OpenClash 移除
   status | test | logs | start | stop | restart | uninstall
@@ -516,7 +584,7 @@ menu() {
             2) do_status ;;
             3) printf '  策略组名称（留空加入所有手动选择组）: ' >&2; read -r _grp || _grp=""; do_openclash "$_grp" ;;
             4) do_openclash_off ;;
-            5) ( do_update ) ;;
+            5) ( do_update "" ) ;;
             6) do_service restart ;;
             7) do_service stop ;;
             8) do_logs ;;
@@ -531,7 +599,7 @@ menu() {
 case "${1:-menu}" in
     menu) need_root; menu ;;
     install) do_install "${2:-}" ;;
-    update) do_update ;;
+    update) do_update "${2:-}" ;;
     openclash) need_root; do_openclash "${2:-}" ;;
     openclash-off) need_root; do_openclash_off ;;
     status) do_status ;;

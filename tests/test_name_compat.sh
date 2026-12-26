@@ -20,7 +20,7 @@ mkdir -p "$(dirname "$MUSICBOX_SYSTEM_SCRIPT")" "$SONGBOX_CFG_DIR"
 source "$ROOT_DIR/musicbox.sh"
 
 [[ "$SCRIPT_NAME" == "musicbox" ]] || fail "SCRIPT_NAME is not musicbox"
-[[ "$VERSION" == "0.3.9" ]] || fail "unexpected release version: $VERSION"
+[[ "$VERSION" == "0.3.10" ]] || fail "unexpected release version: $VERSION"
 [[ "$SYSTEM_SCRIPT" == */musicbox.sh ]] || fail "canonical path is not musicbox.sh"
 [[ "$LEGACY_SYSTEM_SCRIPT" == */vless-server.sh ]] || fail "legacy path was removed"
 pass "canonical and legacy script identities are present"

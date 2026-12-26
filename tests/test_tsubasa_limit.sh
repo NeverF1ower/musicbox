@@ -43,7 +43,7 @@ for i in 1 2 3; do use_node $i; C_SERVER="192.0.2.$i:1"; write_conf "$CONF" $((1
 use_node 1; printf 'probe=http://p/\n' >>"$SETTINGS"
 
 # 单个节点：下载和连接限制立即生效，上传写入配置并只重启该节点
-do_limit 2 down=100 up=20 conn=50 2>/dev/null || die "limit"
+do_limit 2 down=100 up=20 conn=50 || die "limit"
 use_node 2; grep -qx 'max-rate = "20M"' "$CONF" && [ "$(sed -n '/^max-rate/,/^$/p' "$CONF" | tail -n 1)" = "" ] || die "upload limit must be a top-level key"
 [ "$(cat "$TR_TEST_ROOT/rn")" = 2 ] || die "only node 2 restarts"
 grep -q 'oifname "lo" tcp sport 17892 limit rate over 12200 kbytes/second' "$TR_TEST_ROOT/nft" && grep -q 'tcp dport 17892 .* limit rate over 50/second' "$TR_TEST_ROOT/nft" || die "rules"
@@ -83,7 +83,13 @@ echo '<html>404</html>' >"$NEW"; do_self_update 2>/dev/null && die "html accepte
 sed 's/^SCRIPT_VER=.*/SCRIPT_VER="9.0.10"/' "$SELF" >"$NEW"; do_self_update >/dev/null 2>&1; [ "$(script_ver)" = 9.0.10 ] || die "not updated"
 ver_newer 0.3.10 0.3.9 && ! ver_newer 0.3.9 0.3.10 && ! ver_newer 0.3.9 0.3.9 || die "version compare"
 IN
-PATH="$R/stub:$PATH" sh "$TEST_ROOT/t.sh" "$R" "$ROOT_DIR/router/tsubasa-openwrt.sh" || exit 1
+# shellcheck source=openwrt_path.sh
+source "$ROOT_DIR/tests/openwrt_path.sh"
+# 用系统的 sh 而不是 busybox ash：后者会直接调用内置命令，查不出缺失
+HOST_SH=$(command -v sh); BOX="$TEST_ROOT/box"
+if openwrt_path "$BOX"; then RPATH="$R/stub:$BOX"; else RPATH="$R/stub:$PATH"; echo "# 没有 busybox，跳过命令清单检查"; fi
+PATH="$RPATH" "$HOST_SH" "$TEST_ROOT/t.sh" "$R" "$ROOT_DIR/router/tsubasa-openwrt.sh" 2>"$TEST_ROOT/err" || { cat "$TEST_ROOT/err" >&2; exit 1; }
+! grep "not found" "$TEST_ROOT/err" >&2 || fail "the script uses a command OpenWrt does not have"
 # 有真实 nft 时检查语法（链名等保留字，桩程序查不出来）
 if [ "$(id -u)" = 0 ] && command -v nft >/dev/null && unshare -n true 2>/dev/null; then
     printf 'port=17891\nname=a\ndown=5\nconn=9\n' >"$R/etc/tsubasa-router/settings"; rm -f "$R/nft"

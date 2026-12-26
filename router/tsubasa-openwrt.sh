@@ -17,7 +17,7 @@
 #    不在公网线路上丢包，因此不会增加重传。上传限速用 yamabiko 自己的 max-rate
 #═══════════════════════════════════════════════════════════════════════════════
 
-SCRIPT_VER="0.3.9"
+SCRIPT_VER="0.3.10"
 END_MARK="# END tsubasa-openwrt.sh"      # 最后一行，用来确认下载完整
 SCRIPT_URL="https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh"
 
@@ -576,9 +576,9 @@ do_limit() {  # [序号|all] [off | down= up= conn= paths=]
         use_node "$_id"
         set_setting down "$V_down"; set_setting up "$V_up"; set_setting conn "$V_conn"
         [ "$V_paths" = "$(sed -n 's/^paths = //p' "$CONF")" ] || set_setting paths "$V_paths"
-        _sum=$(cksum <"$CONF"); tune_conf "$CONF" || return 1
+        _old_conf=$(cat "$CONF"); tune_conf "$CONF" || return 1
         # 上传限速和 paths 写在配置里，改动后要重启该节点。下载和连接限制立即生效
-        if [ "$_sum" != "$(cksum <"$CONF")" ] && [ ! -f "$ETC/stopped" ]; then
+        if [ "$_old_conf" != "$(cat "$CONF")" ] && [ ! -f "$ETC/stopped" ]; then
             info "正在重启节点「$NODE」"; restart_node; sleep 1; wait_listen || warn "节点「$NODE」没有就绪，请稍后查看状态"
         fi
         ok "「$NODE」$(limit_text)，paths $V_paths"

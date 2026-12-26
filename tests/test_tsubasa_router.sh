@@ -100,7 +100,7 @@ grep -q '已有节点叫' "$TR_TEST_ROOT/log" || die "duplicate name accepted"
 [ ! -f "$TR_TEST_ROOT/fetched" ] || die "shared program downloaded again"
 C2="$ETC/nodes/2/yamabiko.toml"
 grep -qx 'socks-listen = "127.0.0.1:17892"' "$C2" && grep -q 'jp.example.org:24836' "$C2" || die "second node config"
-[ "$(stat -c %a "$C2")" = 640 ] || die "key file mode"
+[ "$(ls -l "$C2" | cut -c1-10)" = -rw-r----- ] || die "key file mode"
 [ "$(grep -o "'name' => '[^']*'" "$OC_MOD" | tr '\n' ' ')" = "'name' => '🇭🇰 香港' 'name' => '🇯🇵 日本' " ] || die "both nodes, in order"
 grep -q "|^(?:🇭🇰 香港|🇯🇵 日本)\\$'" "$OC_MOD" && grep -qx "    - 'jp.example.org'" "$OC_MOD" || die "filter and fake-ip for both"
 
@@ -136,6 +136,12 @@ i=0; while [ $i -lt 21 ]; do do_watchdog; i=$((i + 1)); done
 : >"$ETC/stopped"; do_watchdog; [ "$(cat "$STATE")" = "0 24" ] || die "watchdog ran while stopped"
 rm "$ETC/stopped"; probe() { return 0; }; do_watchdog; [ ! -f "$STATE" ] || die "state kept after recovery"
 IN
-PATH="$R/stub:$PATH" sh "$TEST_ROOT/router_test.sh" "$R" "$code" "$ROUTER" || exit 1
+# shellcheck source=openwrt_path.sh
+source "$ROOT_DIR/tests/openwrt_path.sh"
+# 用系统的 sh 而不是 busybox ash：后者会直接调用内置命令，查不出缺失
+HOST_SH=$(command -v sh); BOX="$TEST_ROOT/box"
+if openwrt_path "$BOX"; then RPATH="$R/stub:$BOX"; else RPATH="$R/stub:$PATH"; echo "# 没有 busybox，跳过命令清单检查"; fi
+PATH="$RPATH" "$HOST_SH" "$TEST_ROOT/router_test.sh" "$R" "$code" "$ROUTER" 2>"$TEST_ROOT/err" || { cat "$TEST_ROOT/err" >&2; exit 1; }
+! grep "not found" "$TEST_ROOT/err" >&2 || fail "the script uses a command OpenWrt does not have"
 pass "router script parses codes strictly, names the node, writes the OpenClash module safely, manages several VPS, and backs off restarts"
 echo "all router client tests passed"

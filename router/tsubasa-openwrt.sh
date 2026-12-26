@@ -13,7 +13,13 @@
 #  • OpenClash 侧只新增一个独立的覆写模块，不修改订阅、已有模块和自定义脚本
 #  • 节点放在一个独立的提供者里，追加到策略组的 use 末尾。mihomo 总是把 proxies 排在 use 前面，
 #    直接写进 proxies 会排到订阅节点之前
+#  • 下载限速用 nftables 限制路由器本机（lo）上的 SOCKS5 连接。接收变慢后 VPS 会自动降速，
+#    不在公网线路上丢包，因此不会增加重传。上传限速用 yamabiko 自己的 max-rate
 #═══════════════════════════════════════════════════════════════════════════════
+
+SCRIPT_VER="0.3.9"
+END_MARK="# END tsubasa-openwrt.sh"      # 最后一行，用来确认下载完整
+SCRIPT_URL="https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh"
 
 # 安装时使用与服务端相同的版本（写在接入码里），update 默认取最新版。
 # YB_VER 是核对过的基准版本，校验值内置；其他版本的校验值取自官方 SHA256SUMS 文件。
@@ -33,6 +39,9 @@ SELF="$LIB/tsubasa-openwrt.sh"
 ETC="$R/etc/$NAME"
 INIT="$R/etc/init.d/$NAME"
 LINK="$R/usr/bin/$NAME"
+MENU_LINK="$R/usr/bin/tsu"      # 菜单快捷命令
+ORDER="$ETC/order"
+NFT_TABLE="tsubasa_router"
 CRON="$R/etc/crontabs/root"
 CRON_TAG="#$NAME-watchdog"
 OC_INIT="$R/etc/init.d/openclash"
@@ -80,12 +89,19 @@ MAX_NODES=8
 
 node_dir() { if [ "$1" = 1 ]; then printf '%s\n' "$ETC"; else printf '%s/nodes/%s\n' "$ETC" "$1"; fi; }
 
+# 按显示顺序输出编号。order 文件里没有的排在后面
 nodes() {
-    _x=1
-    while [ "$_x" -le "$MAX_NODES" ]; do
-        [ ! -f "$(node_dir "$_x")/yamabiko.toml" ] || printf '%s\n' "$_x"
-        _x=$((_x + 1))
+    _seen=" "
+    for _x in $(cat "$ORDER" 2>/dev/null) 1 2 3 4 5 6 7 8; do
+        case "$_x" in [1-8]) ;; *) continue ;; esac
+        case "$_seen" in *" $_x "*) continue ;; esac
+        [ -f "$(node_dir "$_x")/yamabiko.toml" ] || continue
+        _seen="$_seen$_x "; printf '%s\n' "$_x"
     done
+}
+
+save_order() {  # 编号列表
+    printf '%s\n' "$1" | tr '\n' ' ' >"$ORDER.new" && mv -f "$ORDER.new" "$ORDER"
 }
 
 node_count() { nodes | wc -l | tr -d ' '; }
@@ -99,36 +115,55 @@ use_node() {  # 编号
 
 socks_port() { setting port $((17890 + N)); }
 
-each_node() {  # 命令...  在子 shell 里对每个节点执行，任一失败则返回失败
-    _bad=0
-    for _e in $(nodes); do ( use_node "$_e"; "$@" ) || _bad=1; done
+each_node() {  # 命令...  按顺序在子 shell 里对每个节点执行，任一失败则返回失败。POS 是显示序号
+    _bad=0; POS=0
+    for _e in $(nodes); do POS=$((POS + 1)); ( use_node "$_e"; "$@" ) || _bad=1; done
     return $_bad
 }
 
 node_name() { printf '%s\n' "$NODE"; }
 quoted_name() { printf '「%s」' "$NODE"; }
 
-node_line() { printf '   %s  %s    127.0.0.1:%s → %s\n' "$N" "$NODE" "$(socks_port)" "$(conf_server)" >&2; }
+node_state() {
+    if [ -f "$ETC/stopped" ]; then printf '已停止'
+    elif ! listening "$(socks_port)"; then printf '\033[31m未就绪\033[0m'
+    elif [ -f "$STATE" ]; then printf '\033[31m不通\033[0m'
+    else printf '\033[32m运行中\033[0m'; fi
+}
 
-pick_node() {  # 提示语 [编号]。只有一个节点时直接选中
+node_line() {
+    printf '  %s. %s   %b\n' "$POS" "$NODE" "$(node_state)" >&2
+    printf '     127.0.0.1:%s → %s   %s\n' "$(socks_port)" "$(conf_server)" "$(limit_text)" >&2
+}
+
+node_at() {  # 显示序号 -> 编号
+    case "$1" in ''|*[!0-9]*|0*) return 1 ;; esac
+    nodes | sed -n "$1p" | grep .
+}
+
+pick_node() {  # 提示语 [序号]。只有一个节点时直接选中
     if [ "$(node_count)" = 1 ]; then use_node "$(nodes)"; return 0; fi
     _k="${2:-}"
     if [ -z "$_k" ]; then
         each_node node_line
-        printf '  %s（编号，回车取消）: ' "$1" >&2
+        printf '  %s（序号，回车取消）: ' "$1" >&2
         read -r _k || _k=""
         [ -n "$_k" ] || { info "已取消"; return 1; }
     fi
-    nodes | grep -Fxq "$_k" || { err "没有编号为 $_k 的节点"; return 1; }
-    use_node "$_k"
+    _k2=$(node_at "$_k") || { err "没有序号为 $_k 的节点"; return 1; }
+    use_node "$_k2"
 }
 
 use_node 1
 
-write_settings() {  # 端口 名称。保留自定义的探测网址
-    _probe=$(setting probe "")
-    { printf 'port=%s\nname=%s\n' "$1" "$2"; [ -z "$_probe" ] || printf 'probe=%s\n' "$_probe"; } >"$SETTINGS.new" &&
-        mv -f "$SETTINGS.new" "$SETTINGS"
+write_settings() {  # 端口 名称。其余设置保留
+    { printf 'port=%s\nname=%s\n' "$1" "$2"; grep -v '^port=\|^name=' "$SETTINGS" 2>/dev/null; } >"$SETTINGS.new"
+    mv -f "$SETTINGS.new" "$SETTINGS"
+}
+
+set_setting() {  # 键 值，值为空或 0 则删除
+    { grep -v "^$1=" "$SETTINGS" 2>/dev/null; case "$2" in ''|0) ;; *) printf '%s=%s\n' "$1" "$2" ;; esac; } >"$SETTINGS.new"
+    mv -f "$SETTINGS.new" "$SETTINGS"
 }
 
 #── 节点名称 ─────────────────────────────────────────────────────────────────
@@ -235,6 +270,15 @@ enabled = true
 tcp = true
 udp = false
 EOF
+}
+
+# 把本节点的上传限速和多路径数写进配置。更换接入码后也会重新套用
+tune_conf() {  # 文件
+    _up=$(setting up 0); _pt=$(setting paths 0)
+    sed -i '/^max-rate = /d' "$1" || return 1
+    [ "$_pt" = 0 ] || sed -i "s/^paths = .*/paths = $_pt/" "$1" || return 1
+    [ "$_up" = 0 ] || sed -i "s/^paths = .*/&\\
+max-rate = \"${_up}M\"/" "$1"
 }
 
 conf_server() { sed -n 's/^exits = \["musicbox=\(.*\)"\]$/\1/p' "$CONF" 2>/dev/null; }
@@ -353,6 +397,7 @@ start_service() {
         procd_set_param stderr 1
         procd_close_instance
     done
+    [ ! -x "$SELF" ] || "$SELF" limits >/dev/null 2>&1
 }
 EOF
     chmod 755 "$1"
@@ -412,6 +457,8 @@ do_watchdog() {
     installed || return 0
     "$INIT" enabled 2>/dev/null || return 0
     [ ! -f "$ETC/stopped" ] || return 0
+    # 其他程序清空过防火墙规则时补回限速
+    [ -z "$(each_node limit_rules)" ] || nft list table inet "$NFT_TABLE" >/dev/null 2>&1 || apply_limits
     for _e in $(nodes); do ( use_node "$_e"; watch_node ) & done
     wait
 }
@@ -442,6 +489,101 @@ restart_node() {
     else
         "$INIT" restart
     fi
+}
+
+#── 限速 ─────────────────────────────────────────────────────────────────────
+limit_text() {
+    _t1=$(setting down 0); _t2=$(setting up 0); _t3=$(setting conn 0); _o=""
+    [ "$_t1" = 0 ] || _o="$_o 下载≤${_t1}M"
+    [ "$_t2" = 0 ] || _o="$_o 上传≤${_t2}M"
+    [ "$_t3" = 0 ] || _o="$_o 新连接≤${_t3}/秒"
+    printf '%s' "${_o:- 不限速}" | sed 's/^ //'
+}
+
+limit_rules() {
+    _pn=$(socks_port); _dn=$(setting down 0); _cn=$(setting conn 0)
+    if [ "$_dn" != 0 ]; then
+        _bu=$((_dn * 122 / 50)); [ "$_bu" -ge 256 ] || _bu=256
+        # 1 Mbit/s = 122 KiB/s
+        printf '    oifname "lo" tcp sport %s limit rate over %s kbytes/second burst %s kbytes drop\n' "$_pn" $((_dn * 122)) "$_bu"
+    fi
+    [ "$_cn" = 0 ] || printf '    oifname "lo" tcp dport %s tcp flags & (syn | ack) == syn limit rate over %s/second burst %s packets drop\n' "$_pn" "$_cn" $((_cn * 2))
+}
+
+apply_limits() {
+    _rules=$(each_node limit_rules)
+    if ! has nft; then
+        [ -z "$_rules" ] || { err "系统没有 nft（OpenWrt 22.03 起自带），下载限速和新连接限制不可用"; return 1; }
+        return 0
+    fi
+    # 先声明再删除，保证表不存在时也不报错；整段一次生效
+    {
+        printf 'table inet %s {}\ndelete table inet %s\n' "$NFT_TABLE" "$NFT_TABLE"
+        [ -z "$_rules" ] || printf 'table inet %s {\n  chain node_limit {\n    type filter hook output priority 0; policy accept;\n%s\n  }\n}\n' "$NFT_TABLE" "$_rules"
+    } | nft -f - 2>/dev/null || { err "写入限速规则失败，固件可能缺少 nftables 的 limit 支持"; return 1; }
+}
+
+is_limit() {  # 值 上限
+    case "$1" in 0) return 0 ;; ''|*[!0-9]*|0*) return 1 ;; esac
+    [ "${#1}" -le 5 ] && [ "$1" -le "$2" ]
+}
+
+ask_limit() {  # 提示 当前值 上限 -> L_VAL，回车保留
+    while :; do
+        printf '  %s [%s]: ' "$1" "$2" >&2
+        read -r _lv || _lv=""
+        L_VAL="${_lv:-$2}"
+        is_limit "$L_VAL" "$3" && return 0
+        err "请输入 0–$3 的整数"
+    done
+}
+
+do_limit() {  # [序号|all] [off | down= up= conn= paths=]
+    need_installed || return 1
+    _tg="${1:-}"; [ $# = 0 ] || shift
+    if [ -z "$_tg" ] && [ "$(node_count)" -gt 1 ]; then
+        each_node node_line
+        printf '  设置哪个节点（序号，a 表示全部，回车取消）: ' >&2
+        read -r _tg || _tg=""
+        [ -n "$_tg" ] || { info "已取消"; return 0; }
+    fi
+    case "$_tg" in
+        a|all) _ids=$(nodes) ;;
+        '') _ids=$(nodes) ;;
+        *) _ids=$(node_at "$_tg") || { err "没有序号为 $_tg 的节点"; return 1; } ;;
+    esac
+    use_node "$(printf '%s\n' "$_ids" | head -n 1)"
+    V_down=$(setting down 0); V_up=$(setting up 0); V_conn=$(setting conn 0); V_paths=$(sed -n 's/^paths = //p' "$CONF"); V_paths=${V_paths:-1}
+    if [ $# = 0 ]; then
+        info "每个节点单独计算，单位 Mbit/s，0 表示不限，回车保留当前值"
+        ask_limit "下载限速" "$V_down" 10000; V_down=$L_VAL
+        ask_limit "上传限速" "$V_up" 10000; V_up=$L_VAL
+        ask_limit "每秒最多新建连接数（家用建议 50–200）" "$V_conn" 10000; V_conn=$L_VAL
+        while :; do ask_limit "多路径数 paths（1–8，一般用 2–3）" "$V_paths" 8; [ "$L_VAL" = 0 ] || break; done
+        V_paths=$L_VAL
+    fi
+    for _kv in "$@"; do
+        case "$_kv" in
+            off) V_down=0; V_up=0; V_conn=0 ;;
+            down=*) V_down=${_kv#*=} ;; up=*) V_up=${_kv#*=} ;; conn=*) V_conn=${_kv#*=} ;; paths=*) V_paths=${_kv#*=} ;;
+            *) err "不认识的参数 $_kv，可用 down= up= conn= paths= 或 off"; return 1 ;;
+        esac
+    done
+    is_limit "$V_down" 10000 && is_limit "$V_up" 10000 && is_limit "$V_conn" 10000 && is_limit "$V_paths" 8 && [ "$V_paths" != 0 ] || {
+        err "数值无效：速度和连接数为 0–10000 的整数，paths 为 1–8"; return 1; }
+    [ "$V_down$V_conn" = 00 ] || has nft || { err "系统没有 nft（OpenWrt 22.03 起自带），只能设置上传限速和 paths"; return 1; }
+    for _id in $_ids; do
+        use_node "$_id"
+        set_setting down "$V_down"; set_setting up "$V_up"; set_setting conn "$V_conn"
+        [ "$V_paths" = "$(sed -n 's/^paths = //p' "$CONF")" ] || set_setting paths "$V_paths"
+        _sum=$(cksum <"$CONF"); tune_conf "$CONF" || return 1
+        # 上传限速和 paths 写在配置里，改动后要重启该节点。下载和连接限制立即生效
+        if [ "$_sum" != "$(cksum <"$CONF")" ] && [ ! -f "$ETC/stopped" ]; then
+            info "正在重启节点「$NODE」"; restart_node; sleep 1; wait_listen || warn "节点「$NODE」没有就绪，请稍后查看状态"
+        fi
+        ok "「$NODE」$(limit_text)，paths $V_paths"
+    done
+    apply_limits
 }
 
 #── OpenClash ────────────────────────────────────────────────────────────────
@@ -546,10 +688,10 @@ do_openclash() {  # [策略组名]，不填则加入所有 select 组
     oc_restart
 }
 
-do_rename() {  # [编号] [新名称]
+do_rename() {  # [序号] [新名称]
     need_installed || return 1
     _want_n=""
-    if [ -n "${1:-}" ] && nodes | grep -Fxq -- "$1"; then _want_n="$1"; shift; fi
+    if [ -n "${1:-}" ] && node_at "$1" >/dev/null; then _want_n="$1"; shift; fi
     pick_node "修改哪个节点" "$_want_n" || return 1
     if [ -n "${1:-}" ]; then parse_name "$1" || return 1; else ask_name; fi
     _old="$NODE"; NODE="$N_NAME"
@@ -560,6 +702,31 @@ do_rename() {  # [编号] [新名称]
     fi
     [ "$_old" = "$NODE" ] || info "改名后，正在使用「$_old」的策略组会回到组内第一个节点，请重新选择"
     oc_restart
+}
+
+do_order() {  # [新顺序]，如 3 1 2
+    need_installed || return 1
+    _n=$(node_count)
+    [ "$_n" -gt 1 ] || { info "只有一个节点，不需要排序"; return 0; }
+    _new="$*"
+    if [ -z "$_new" ]; then
+        each_node node_line
+        printf '  按想要的顺序输入序号，用空格隔开，如 %s（回车取消）: ' "$(nodes | sed -n '=' | sort -rn | tr '\n' ' ' | sed 's/ $//')" >&2
+        read -r _new || _new=""
+        [ -n "$_new" ] || { info "已取消"; return 0; }
+    fi
+    _ord=""; _got=" "
+    for _q in $_new; do
+        _w=$(node_at "$_q") || { err "没有序号为 $_q 的节点"; return 1; }
+        case "$_got" in *" $_w "*) err "序号 $_q 重复了"; return 1 ;; esac
+        _got="$_got$_w "; _ord="$_ord $_w"
+    done
+    # shellcheck disable=SC2086
+    set -- $_ord
+    [ $# = "$_n" ] || { err "共有 $_n 个节点，请写全所有序号"; return 1; }
+    save_order "${_ord# }" || return 1
+    ok "新的顺序：$(each_node quoted_name)"
+    if oc_attached && oc_has_modules; then oc_attach "$(oc_group)" && oc_restart; fi
 }
 
 oc_restart() {
@@ -597,7 +764,7 @@ rollback_install() {  # 备份目录 fresh|replace|add
         *)
             [ ! -x "$INIT" ] || "$INIT" disable 2>/dev/null
             cron_set off
-            rm -rf "$LIB" "$ETC"; rm -f "$INIT" "$LINK" ;;
+            unlink_menu; rm -rf "$LIB" "$ETC"; rm -f "$INIT" "$LINK" ;;
     esac
 }
 
@@ -692,7 +859,7 @@ do_install() {
     chmod 755 "$SELF"
     NODE="$N_NAME"
     # 密钥只有 root 和服务所在的组可读
-    if ! { write_settings "$_p" "$NODE" && (umask 077; write_conf "$_t/conf" "$_p") &&
+    if ! { write_settings "$_p" "$NODE" && (umask 077; write_conf "$_t/conf" "$_p") && tune_conf "$_t/conf" &&
            { cmp -s "$_t/yamabiko" "$BIN" || { cp "$_t/yamabiko" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN"; }; } &&
            cp "$_t/conf" "$CONF" && chown root:nogroup "$ETC" "$CONF" && chmod 750 "$ETC" && chmod 640 "$CONF" &&
            { [ "$N" = 1 ] || { chown root:nogroup "$ETC/nodes" "${CONF%/*}" && chmod 750 "$ETC/nodes" "${CONF%/*}"; }; } &&
@@ -700,11 +867,13 @@ do_install() {
         err "写入文件失败，正在回退"; rollback_install "$_t" "$MODE"; return 1
     fi
     rm -f "$STATE" "$ETC/stopped"
+    link_menu
     "$INIT" enable; "$INIT" start
     if ! wait_listen; then
         err "连不上这台 VPS，正在回退。请检查 VPS 的 UDP 端口是否放行、接入码是否已失效"; do_logs >&2; rollback_install "$_t" "$MODE"; return 1
     fi
     cron_set on
+    [ "$MODE" != add ] || save_order "$(nodes | grep -Fxv "$N") $N"
     ok "节点「$NODE」已运行（yamabiko $(bin_version)）：127.0.0.1:$_p → $C_SERVER，开机自启，看门狗每 2 分钟检查一次"
 
     if probe_wait 25; then
@@ -724,35 +893,79 @@ do_install() {
     else
         print_manual_node
     fi
-    info "以后用 $NAME 命令管理（status / test / logs / rename / del / update / uninstall）。添加另一台 VPS：$NAME install"
+    if menu_linked; then info "以后输入 tsu 打开菜单，可以改名、排序、限速、添加其他 VPS"
+    else info "以后输入 $NAME 打开菜单，可以改名、排序、限速、添加其他 VPS"; fi
 }
 
-do_del() {  # [编号]
+do_del() {  # [序号]
     need_installed || return 1
     if [ "$(node_count)" = 1 ]; then info "只有一个节点。全部移除请用 $NAME uninstall，换 VPS 请用 $NAME install"; return 1; fi
     pick_node "删除哪个节点" "${1:-}" || return 1
     ask_yes "删除节点「$NODE」（$(conf_server)）及其密钥? 其他节点会断开几秒" || return 0
     _gone="$NODE"
     [ -f "$ETC/stopped" ] || "$INIT" stop >/dev/null 2>&1
+    _ord=$(nodes | grep -Fxv "$N")
     rm -f "$CONF" "$SETTINGS" "$STATE"
     if [ "$N" = 1 ]; then
-        # 节点 1 的位置要一直有文件，由编号最小的节点补上
-        _e=$(nodes | head -n 1); _nd=$(node_dir "$_e")
+        # 节点 1 的位置要一直有文件，由排在最前的节点补上
+        _e=$(printf '%s\n' "$_ord" | head -n 1); _nd=$(node_dir "$_e")
         mv -f "$_nd/settings" "$ETC/settings" && mv -f "$_nd/yamabiko.toml" "$ETC/yamabiko.toml" || return 1
         rm -f "$R/tmp/$NAME.state.$_e"; rmdir "$_nd" 2>/dev/null
+        _ord=$(printf '%s\n' "$_ord" | sed "s/^$_e\$/1/")
     else
         rmdir "${CONF%/*}" 2>/dev/null
     fi
+    save_order "$_ord"
     use_node 1
     [ -f "$ETC/stopped" ] || { "$INIT" start; any_listen || warn "剩下的节点没有就绪，请查看 $NAME status"; }
     ok "已删除节点「$_gone」。VPS 上对应的客户端可用 mb --tsubasa client-del <名称> 移除"
     ! oc_attached || do_openclash "$(oc_group)"
 }
 
-# 从新下载的脚本执行时，顺便更新已安装的脚本
+menu_linked() { [ -L "$MENU_LINK" ] && [ "$(readlink "$MENU_LINK")" = "$SELF" ]; }
+
+link_menu() {  # 系统里已有别的 tsu 命令时不覆盖
+    menu_linked && return 0
+    if [ -e "$MENU_LINK" ] || [ -L "$MENU_LINK" ]; then warn "系统里已有 tsu 命令，没有覆盖。请用 $NAME 打开菜单"; return 0; fi
+    ln -s "$SELF" "$MENU_LINK"
+}
+
+unlink_menu() { ! menu_linked || rm -f "$MENU_LINK"; }
+
+# 从新下载的脚本执行时更新已安装的脚本，并补齐服务文件和快捷命令
 sync_self() {
-    case "$0" in *tsubasa-openwrt.sh) ;; *) return 0 ;; esac
-    [ ! -f "$0" ] || ! installed || cmp -s "$0" "$SELF" || { cp "$0" "$SELF" && chmod 755 "$SELF"; }
+    installed || return 0
+    case "$0" in
+        *tsubasa-openwrt.sh)
+            # 不用较旧的下载文件覆盖已更新过的脚本
+            if [ -f "$0" ] && ! cmp -s "$0" "$SELF" && ! ver_newer "$(script_ver)" "$SCRIPT_VER"; then
+                cp "$0" "$SELF.new" && chmod 755 "$SELF.new" && mv -f "$SELF.new" "$SELF"
+            fi ;;
+    esac
+    write_init "$INIT.new" && if cmp -s "$INIT.new" "$INIT"; then rm -f "$INIT.new"; else mv -f "$INIT.new" "$INIT"; fi
+    link_menu
+}
+
+script_ver() { sed -n 's/^SCRIPT_VER="\([0-9.]*\)"$/\1/p' "$SELF" 2>/dev/null | head -n 1; }   # 已安装脚本的版本
+
+ver_newer() {  # a 比 b 新，形如 0.3.10
+    awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, "."); for (i = 1; i <= 3; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 } exit 1 }'
+}
+
+do_self_update() {
+    need_root; need_installed && need_curl || return 1
+    _f=$(mktemp "$R/tmp/$NAME.XXXXXX") || return 1
+    if ! fetch_direct -o "$_f" "$SCRIPT_URL"; then rm -f "$_f"; err "下载脚本失败，请检查能否访问 GitHub"; return 1; fi
+    _nv=$(sed -n 's/^SCRIPT_VER="\([0-9.]*\)"$/\1/p' "$_f" | head -n 1)
+    if [ -z "$_nv" ] || ! grep -Fxq "MARK=\"$MARK\"" "$_f" || [ "$(tail -n 1 "$_f")" != "$END_MARK" ] || ! sh -n "$_f" 2>/dev/null; then
+        rm -f "$_f"; err "下载到的脚本不完整，没有更新"; return 1
+    fi
+    if ver_newer "$_nv" "$SCRIPT_VER"; then
+        cp "$_f" "$SELF.new" && chmod 755 "$SELF.new" && mv -f "$SELF.new" "$SELF" || { rm -f "$_f"; return 1; }
+        rm -f "$_f"; "$SELF" sync; ok "脚本 $SCRIPT_VER → $_nv"
+    else
+        rm -f "$_f"; info "脚本已是最新（$SCRIPT_VER）"
+    fi
 }
 
 probe_id() { ! probe || printf '%s\n' "$N"; }
@@ -813,7 +1026,8 @@ do_uninstall() {
     fi
     cron_set off
     each_node clear_state
-    rm -rf "$LIB" "$ETC"; rm -f "$LINK"
+    ! has nft || nft delete table inet "$NFT_TABLE" 2>/dev/null
+    unlink_menu; rm -rf "$LIB" "$ETC"; rm -f "$LINK"
     ok "已卸载。VPS 上对应的客户端可用 mb --tsubasa client-del <名称> 移除"
     [ "$_oc" = no ] || oc_restart
 }
@@ -836,7 +1050,7 @@ test_node() {
 
 do_status() {
     need_installed || return 1
-    info "yamabiko $(bin_version)（协议版本 $(bin_wire)），共 $(node_count) 个节点"
+    info "脚本 $SCRIPT_VER，yamabiko $(bin_version)（协议版本 $(bin_wire)），共 $(node_count) 个节点"
     each_node node_line
     if [ -f "$ETC/stopped" ]; then warn "已手动停止"; else do_test; fi
     if grep -q "$CRON_TAG\$" "$CRON" 2>/dev/null; then ok "看门狗已开启"; else warn "看门狗未开启"; fi
@@ -860,51 +1074,104 @@ do_service() {
 
 usage() {
     cat >&2 <<EOF
-用法: $NAME <命令>
+用法: tsu 打开菜单，或 $NAME <命令>
   install [接入码]     安装。已安装时添加另一台 VPS，或更换现有节点的接入码
                        （接入码在 VPS 上用 mb --tsubasa router 获取，每台 VPS 各取一个）
-  del [编号]           删除一个节点
+  del [序号]           删除一个节点
+  rename [序号] [名称] 修改节点名称，可带国旗（:us: 会换成 🇺🇸）
+  order [新顺序]       调整节点顺序，如 order 3 1 2
+  limit [序号|all] [down=100 up=20 conn=100 paths=2 | off]
+                       按节点限速（Mbit/s）和限制每秒新建连接数，0 为不限
   update [版本]        更新 yamabiko，默认最新版，失败自动换回；VPS 仍是旧协议时会拦住
+  self-update          更新本脚本
   openclash [策略组]   接入 OpenClash；不写策略组则加入所有手动选择组，放在组内最后
   openclash-off        从 OpenClash 移除
-  rename [编号] [名称] 修改节点名称，可带国旗（:us: 会换成 🇺🇸）
   status | test | logs | start | stop | restart | uninstall
 下载慢时: TR_MIRROR=<GitHub 加速前缀> 或 TR_FILE=<本地压缩包>，都会核对 SHA-256
 EOF
 }
 
+menu_header() {
+    [ ! -t 2 ] || printf '\033[H\033[2J' >&2
+    printf '\n  Tsubasa 路由器客户端 %s\n' "$SCRIPT_VER" >&2
+    if ! installed; then printf '  尚未安装，选 1 开始\n\n' >&2; return 0; fi
+    if oc_attached; then _oc="已接入 OpenClash"; else _oc="未接入 OpenClash"; fi
+    printf '  yamabiko %s · %s\n\n' "$(bin_version)" "$_oc" >&2
+    each_node node_line
+    printf '\n' >&2
+}
+
+menu_service() {
+    printf '  1 重启  2 停止  3 启动  回车取消: ' >&2; read -r _m2 || return 0
+    case "$_m2" in 1) do_service restart ;; 2) do_service stop ;; 3) do_service start ;; esac
+}
+
+menu_openclash() {
+    printf '  1 接入或重新应用  2 只加入某个策略组  3 移除  回车取消: ' >&2; read -r _m2 || return 0
+    case "$_m2" in
+        1) if oc_attached; then do_openclash "$(oc_group)"; else do_openclash ""; fi ;;
+        2) printf '  策略组名称（留空加入所有手动选择组）: ' >&2; read -r _grp || _grp=""; do_openclash "$_grp" ;;
+        3) do_openclash_off ;;
+    esac
+}
+
 menu() {
     while :; do
         use_node 1
-        printf '\n  Tsubasa 路由器客户端（yamabiko → OpenClash）\n' >&2
-        printf '   1 安装 / 添加节点 / 更换接入码\n   2 状态\n   3 接入 OpenClash\n   4 从 OpenClash 移除\n   5 更新 yamabiko\n' >&2
-        printf '   6 重启\n   7 停止\n   8 日志\n   9 卸载\n  10 修改节点名称\n  11 删除节点\n   0 退出\n  请选择: ' >&2
+        menu_header
+        cat >&2 <<'EOF'
+   1 添加节点 / 更换接入码
+   2 修改名称
+   3 调整顺序
+   4 删除节点
+   5 限速与限流
+   6 测试所有节点
+   7 OpenClash 接入
+   8 升级程序（脚本和 yamabiko）
+   9 重启 / 停止 / 启动
+  10 查看日志
+  11 卸载
+   0 退出
+EOF
+        printf '  请选择: ' >&2
         read -r _m || return 0
+        # 每项在子 shell 里执行，中途退出不影响菜单
         case "$_m" in
             1) ( do_install "" ) ;;
-            2) do_status ;;
-            3) printf '  策略组名称（留空加入所有手动选择组）: ' >&2; read -r _grp || _grp=""; do_openclash "$_grp" ;;
-            4) do_openclash_off ;;
-            5) ( do_update "" ) ;;
-            6) do_service restart ;;
-            7) do_service stop ;;
-            8) do_logs ;;
-            9) do_uninstall ;;
-            10) do_rename ;;
-            11) do_del "" ;;
+            2) ( do_rename ) ;;
+            3) ( do_order ) ;;
+            4) ( do_del "" ) ;;
+            5) ( do_limit ) ;;
+            6) ( do_test ) ;;
+            7) ( menu_openclash ) ;;
+            8) ( do_self_update ); ( "$SELF" update )
+               # 脚本可能已更新，换成新脚本继续
+               [ "$(script_ver)" = "$SCRIPT_VER" ] || { menu_pause; exec "$SELF" menu; } ;;
+            9) ( menu_service ) ;;
+            10) ( do_logs ) ;;
+            11) ( do_uninstall ) ;;
             0) return 0 ;;
+            '') continue ;;
             *) err "无效选择" ;;
         esac
+        menu_pause
     done
 }
+
+menu_pause() { printf '\n  按回车返回菜单 ' >&2; read -r _z || exit 0; }
 
 [ -z "${TR_TEST_SOURCE:-}" ] || return 0
 case "${1:-menu}" in
     menu) need_root; sync_self; menu ;;
     install) do_install "${2:-}" ;;
     update) do_update "${2:-}" ;;
+    self-update) do_self_update ;;
     openclash) need_root; sync_self; do_openclash "${2:-}" ;;
     rename) need_root; sync_self; shift; do_rename "$@" ;;
+    order) need_root; sync_self; shift; do_order "$@" ;;
+    limit) need_root; sync_self; shift; do_limit "$@" ;;
+    limits) apply_limits ;;
+    sync) need_root; sync_self ;;
     del) need_root; sync_self; do_del "${2:-}" ;;
     openclash-off) need_root; do_openclash_off ;;
     status) do_status ;;
@@ -916,3 +1183,4 @@ case "${1:-menu}" in
     -h|--help|help) usage ;;
     *) usage; exit 1 ;;
 esac
+# END tsubasa-openwrt.sh

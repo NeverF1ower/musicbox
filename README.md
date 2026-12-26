@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.8`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.9`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -412,19 +412,43 @@ tsubasa-router install
 - 所有节点共用一个 Yamabiko 程序，因此各台 VPS 的 Tsubasa 需要是同一代版本（如都是 310–319）。
 - 每个节点会多占一份内存，小内存路由器请按需添加。
 
+**菜单**
+
+在路由器上输入 `tsu` 打开菜单。顶部显示所有节点的状态、地址和限速，下面可以添加、改名、排序、删除节点，设置限速，升级脚本和 Yamabiko。系统里已有别的 `tsu` 命令时不会覆盖，请改用 `tsubasa-router`。
+
+**限速与限流**
+
+菜单 `5` 或 `tsubasa-router limit`，按节点设置，0 为不限：
+
+| 项目 | 说明 |
+| --- | --- |
+| 下载限速（Mbit/s） | 限制路由器本机的 SOCKS5 连接，VPS 随之降速，不增加公网重传。立即生效 |
+| 上传限速（Mbit/s） | 使用 Yamabiko 的 `max-rate`，改动时该节点重连几秒 |
+| 每秒新建连接数 | 避免 BT、测速等瞬间打开大量连接。超出的连接稍后自动重试 |
+| 多路径数 paths | 1–8，改动时该节点重连几秒 |
+
+例如 `tsubasa-router limit 1 down=100 up=20 conn=100`，取消用 `tsubasa-router limit 1 off`，全部节点把序号换成 `all`。
+
+- 限速只针对 TCP，UDP（游戏、语音、QUIC）不受限制。实际速度可能比设定值高一成左右。
+- 下载限速和新建连接限制需要系统带 `nft`（OpenWrt 22.03 起自带）。
+- 这里只管这台路由器。要保护 VPS 不被所有客户端跑满，在 VPS 上执行 `mb --tsubasa limit 280`（或 `18 → 18`），限制全部客户端合计的 TCP 下载速度，`off` 取消。
+
 **路由器上的命令**
 
 | 命令 | 功能 |
 | --- | --- |
-| `tsubasa-router` | 打开菜单 |
+| `tsu` 或 `tsubasa-router` | 打开菜单 |
+| `tsubasa-router order [新顺序]` | 调整节点顺序，如 `order 3 1 2` |
+| `tsubasa-router limit [序号\|all] [...]` | 限速与限流，见上文 |
+| `tsubasa-router self-update` | 更新脚本本身 |
 | `tsubasa-router status` / `test` / `logs` | 查看状态、测试隧道、查看日志 |
 | `tsubasa-router openclash [策略组]` | 接入 OpenClash。不写策略组时加入所有手动选择（select）组 |
 | `tsubasa-router install` | 添加另一台 VPS，或更换现有节点的接入码 |
-| `tsubasa-router del [编号]` | 删除一个节点，编号见 `status` |
-| `tsubasa-router rename [编号] [名称]` | 修改节点名称。改名后，正在使用它的策略组需要重新选择 |
+| `tsubasa-router del [序号]` | 删除一个节点，序号见菜单或 `status` |
+| `tsubasa-router rename [序号] [名称]` | 修改节点名称。改名后，正在使用它的策略组需要重新选择 |
 | `tsubasa-router openclash-off` | 从 OpenClash 移除 |
 | `tsubasa-router stop` / `start` / `restart` | 停止后看门狗不会再拉起，重启路由器也不会自动运行 |
-| `tsubasa-router update [版本]` | 更新 Yamabiko，默认最新版，检查不通过时换回旧程序。更新脚本本身：重新下载后执行 `sh /tmp/tsubasa-openwrt.sh update` |
+| `tsubasa-router update [版本]` | 更新 Yamabiko，默认最新版，检查不通过时换回旧程序 |
 | `tsubasa-router uninstall` | 卸载程序、配置、看门狗和 OpenClash 模块 |
 
 **说明**
@@ -567,6 +591,7 @@ tc qdisc show
 | `mb --tsubasa publish [名称]` | 在现有 HTTPS 订阅站点开启或查看某客户端独立的 Yamabiko 链接 |
 | `mb --tsubasa unpublish [名称]` | 撤销原生订阅链接 |
 | `mb --tsubasa upgrade [版本]` | 原地升级网关、转发与加固通道，默认最新版，失败自动回退 |
+| `mb --tsubasa limit [速度]` | 网关发往全部客户端的总下载限速（Mbit/s），`off` 取消 |
 | `mb --tsubasa migrate` | 旧版 `/30` 单客户端网关迁移为多客户端 |
 | `mb --tsubasa clients` | 列出网关客户端 |
 | `mb --tsubasa router [名称]` | 生成 OpenWrt 路由器的安装命令与接入码 |
@@ -661,6 +686,14 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.9
+
+- 路由器客户端：输入 `tsu` 打开菜单，直接显示节点状态，可改名、排序、删除、升级。
+- 路由器客户端：按节点设置下载、上传限速和每秒新建连接数，见 [限速与限流](#openwrt-路由器接入-openclash)。
+- 新增 `mb --tsubasa limit`，限制网关总下载速度，减轻小机器的 CPU 负载。
+- 已安装的路由器：重新下载脚本后执行 `sh /tmp/tsubasa-openwrt.sh`，节点和密钥不变。以后可在菜单里升级脚本。
+- 运行 `bash tests/test_tsubasa_limit.sh` 可离线检查限速、排序和脚本更新。
 
 ### v0.3.8
 

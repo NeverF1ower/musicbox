@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# 限速：VPS 网关总限速的写入与回退，路由器按节点限速、排序和快捷命令（离线）
+set -uo pipefail
+ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+TEST_ROOT=$(mktemp -d); trap 'rm -rf "$TEST_ROOT"' EXIT
+fail() { echo "not ok - $*" >&2; exit 1; }
+pass() { echo "ok - $*"; }
+
+# --- VPS
+export SONGBOX_SOURCE_ONLY=1 SONGBOX_CFG_DIR="$TEST_ROOT/etc/vless-reality" \
+       MUSICBOX_TEST_TS_HOME="$TEST_ROOT/ts" MUSICBOX_TEST_TSL_HOME="$TEST_ROOT/tsl"
+mkdir -p "$SONGBOX_CFG_DIR" "$MUSICBOX_TEST_TS_HOME"
+# shellcheck source=../musicbox.sh
+source "$ROOT_DIR/musicbox.sh"
+_ts_gateway_profile() { grep -Fxq 'mode = "server"' "$TS_CONF"; }
+svc() { return 0; }
+RESTARTS=0; OK=true; _ts_start() { echo r >>"$TEST_ROOT/restarts"; [[ -f "$TEST_ROOT/ok" ]]; }
+touch "$TEST_ROOT/ok"
+printf '%s\nmode = "server"\nstreams = true\npeers = "x"\n' "$TS_MARK" >"$TS_CONF"; chmod 600 "$TS_CONF"; cp "$TS_CONF" "$TEST_ROOT/orig"
+_ts_limit 280 2>/dev/null || fail "set limit"
+grep -Fxq 'max-rate = "280M"' "$TS_CONF" && [[ "$(_ts_limit_value)" == 280 && "$(stat -c %a "$TS_CONF")" == 600 ]] || fail "limit written"
+_ts_limit 100 2>/dev/null; [[ $(grep -c '^max-rate' "$TS_CONF") == 1 && "$(_ts_limit_value)" == 100 ]] || fail "limit replaced"
+for bad in abc -1 10001 1.5 '5"' 007; do _ts_limit "$bad" 2>/dev/null && fail "accepted $bad"; done
+[[ "$(_ts_limit_value)" == 100 ]] || fail "bad value changed the limit"
+rm "$TEST_ROOT/ok"; _ts_limit 50 2>/dev/null && fail "failed restart reported success"
+[[ "$(_ts_limit_value)" == 100 ]] || fail "not rolled back"
+touch "$TEST_ROOT/ok"; _ts_limit off 2>/dev/null; cmp -s "$TS_CONF" "$TEST_ROOT/orig" || fail "off must restore the original file"
+[[ -z "$(find "$TS_HOME" -name '.limit.*')" ]] || fail "temporary files left"
+sed -i '/^streams/d' "$TS_CONF"; _ts_limit 50 2>/dev/null && fail "accepted without streams"
+pass "gateway limit is validated, replaced, removed and rolled back"
+
+# --- 路由器
+R="$TEST_ROOT/router"; mkdir -p "$R"/{etc/init.d,etc/tsubasa-router/nodes/2,etc/tsubasa-router/nodes/3,usr/lib/tsubasa-router,usr/bin,tmp,stub}
+printf '#!/bin/sh\nexit 0\n' >"$R/stub/logger"; printf '#!/bin/sh\ncase "$1" in list) exit 1;; esac\ncat >"%s/nft"\n' "$R" >"$R/stub/nft"
+cp "$R/stub/logger" "$R/usr/lib/tsubasa-router/yamabiko"; cp "$ROOT_DIR/router/tsubasa-openwrt.sh" "$R/usr/lib/tsubasa-router/"; chmod 755 "$R"/stub/* "$R"/usr/lib/tsubasa-router/*
+cat >"$TEST_ROOT/t.sh" <<'IN'
+TR_TEST_SOURCE=1; TR_TEST_ROOT="$1"; . "$2"
+die() { echo "not ok - $*" >&2; exit 1; }
+restart_node() { echo "$N" >>"$TR_TEST_ROOT/rn"; }; wait_listen() { return 0; }; sleep() { :; }; listening() { return 0; }; probe() { return 0; }
+write_init "$INIT"; n=0
+C_KEY=k C_ADDR=10.0.0.3/24 C_FEC=true C_PATHS=3
+for i in 1 2 3; do use_node $i; C_SERVER="192.0.2.$i:1"; write_conf "$CONF" $((17890 + i)); write_settings $((17890 + i)) "N$i"; done
+use_node 1; printf 'probe=http://p/\n' >>"$SETTINGS"
+
+# 单个节点：下载和连接限制立即生效，上传写入配置并只重启该节点
+do_limit 2 down=100 up=20 conn=50 2>/dev/null || die "limit"
+use_node 2; grep -qx 'max-rate = "20M"' "$CONF" && [ "$(sed -n '/^max-rate/,/^$/p' "$CONF" | tail -n 1)" = "" ] || die "upload limit must be a top-level key"
+[ "$(cat "$TR_TEST_ROOT/rn")" = 2 ] || die "only node 2 restarts"
+grep -q 'oifname "lo" tcp sport 17892 limit rate over 12200 kbytes/second' "$TR_TEST_ROOT/nft" && grep -q 'tcp dport 17892 .* limit rate over 50/second' "$TR_TEST_ROOT/nft" || die "rules"
+grep -q '17891\|17893' "$TR_TEST_ROOT/nft" && die "other nodes limited"
+do_limit 2 down=80 2>/dev/null; [ "$(wc -l <"$TR_TEST_ROOT/rn")" = 1 ] || die "download change must not restart"
+[ "$(setting up)" = 20 ] || die "unnamed values must be kept"
+for bad in down=-1 down=1.5 up=abc conn=99999 paths=0 paths=9 speed=1 'down=5;x' down=007; do do_limit 2 "$bad" 2>/dev/null && die "accepted $bad"; done
+[ "$(setting down)" = 80 ] || die "bad value saved"
+printf '\n\n\n2\n' | do_limit 2 >/dev/null 2>&1; use_node 2; grep -qx 'paths = 2' "$CONF" && grep -qx 'max-rate = "20M"' "$CONF" || die "interactive paths"
+
+# 更换接入码后仍保留；改名和端口写入不丢设置
+C_SERVER=192.0.2.9:1; write_conf "$CONF" 17892; tune_conf "$CONF"; grep -qx 'paths = 2' "$CONF" && [ "$(grep -c '^max-rate' "$CONF")" = 1 ] || die "tuning lost with a new code"
+write_settings 17892 X; [ "$(setting down)/$(setting name)" = 80/X ] || die "settings lost"
+do_limit all down=10 2>/dev/null; [ "$(grep -c 'sport' "$TR_TEST_ROOT/nft")" = 3 ] || die "all nodes"
+do_limit all off 2>/dev/null; grep -q 'chain' "$TR_TEST_ROOT/nft" && die "off must remove the rules"
+use_node 2; grep -q max-rate "$CONF" && die "upload limit left"
+use_node 1; [ "$(setting probe)" = http://p/ ] || die "probe setting lost"
+
+# 排序：序号跟随显示顺序
+do_order 3 1 2 </dev/null 2>/dev/null; [ "$(each_node node_name | tr '\n' ' ')" = "N3 N1 X " ] || die "order"
+[ "$(oc_payload_names 2>/dev/null; each_node oc_payload | grep -o "'name' => '[^']*'" | tr -d '\n')" = "'name' => 'N3''name' => 'N1''name' => 'X'" ] || die "OpenClash order"
+for bad in "1 2" "1 1 2" "1 2 4" "a b c" "1 2 3 3"; do # shellcheck disable=SC2086
+    do_order $bad </dev/null 2>/dev/null && die "bad order accepted: $bad"; done
+do_rename 1 三 </dev/null 2>/dev/null; use_node 3; [ "$(setting name)" = 三 ] || die "rename by position"
+printf 'y\n' | do_del 2 >/dev/null 2>&1; [ "$(each_node node_name | tr '\n' ' ')" = "三 X " ] || die "delete by position keeps the order"
+use_node 1; [ -f "$CONF" ] || die "node 1 slot must be filled"
+
+# 快捷命令：不覆盖别人的 tsu
+link_menu; menu_linked || die "tsu link"; unlink_menu; [ ! -e "$MENU_LINK" ] || die "unlink"
+echo mine >"$MENU_LINK"; link_menu 2>/dev/null; unlink_menu; [ "$(cat "$MENU_LINK")" = mine ] || die "foreign tsu touched"; rm "$MENU_LINK"
+
+# 脚本自更新：只接受完整且更新的版本
+need_root() { :; }; need_curl() { :; }; NEW="$TR_TEST_ROOT/new.sh"; fetch_direct() { cp "$NEW" "$2"; }
+sed 's/^SCRIPT_VER=.*/SCRIPT_VER="0.3.1"/' "$SELF" >"$NEW"; do_self_update 2>/dev/null; [ "$(script_ver)" = "$SCRIPT_VER" ] || die "downgraded"
+sed 's/^SCRIPT_VER=.*/SCRIPT_VER="9.0.10"/' "$SELF" | head -n 300 >"$NEW"; do_self_update 2>/dev/null && die "truncated script accepted"
+echo '<html>404</html>' >"$NEW"; do_self_update 2>/dev/null && die "html accepted"
+sed 's/^SCRIPT_VER=.*/SCRIPT_VER="9.0.10"/' "$SELF" >"$NEW"; do_self_update >/dev/null 2>&1; [ "$(script_ver)" = 9.0.10 ] || die "not updated"
+ver_newer 0.3.10 0.3.9 && ! ver_newer 0.3.9 0.3.10 && ! ver_newer 0.3.9 0.3.9 || die "version compare"
+IN
+PATH="$R/stub:$PATH" sh "$TEST_ROOT/t.sh" "$R" "$ROOT_DIR/router/tsubasa-openwrt.sh" || exit 1
+# 有真实 nft 时检查语法（链名等保留字，桩程序查不出来）
+if [ "$(id -u)" = 0 ] && command -v nft >/dev/null && unshare -n true 2>/dev/null; then
+    printf 'port=17891\nname=a\ndown=5\nconn=9\n' >"$R/etc/tsubasa-router/settings"; rm -f "$R/nft"
+    PATH="$R/stub:$PATH" sh -c 'TR_TEST_SOURCE=1; TR_TEST_ROOT="$1"; . "$2"; apply_limits' - "$R" "$ROOT_DIR/router/tsubasa-openwrt.sh"
+    out=$(unshare -n nft -c -f "$R/nft" 2>&1) || fail "real nft rejects the rules: $out"
+fi
+pass "router limits per node, keeps settings, reorders nodes and updates itself safely"

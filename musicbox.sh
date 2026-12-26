@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.8 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.9 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,10 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.9
+#    • 路由器客户端：输入 tsu 打开菜单，可改名、排序、删除、升级，并按节点限速和限制新建连接数
+#    • 新增 mb --tsubasa limit：限制网关发往全部客户端的总下载速度，减轻小机器的 CPU 负载（菜单 18 → 18）
 #
 #  v0.3.8
 #    • 路由器客户端可同时接入多台 VPS，每台一个节点（同一条安装命令，已安装时选择添加或替换）
@@ -114,7 +118,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.8"
+readonly VERSION="0.3.9"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router+ts-latest"
@@ -15442,6 +15446,33 @@ _ts_bin_name() {
     if [[ -f "$TS_HOME/tsubasa-tun" ]]; then echo tsubasa-tun; else echo tsubasa-server; fi
 }
 
+# 网关总限速（上游 max-rate）：所有客户端共用，只管以 streams 传输的 TCP 下载。
+_ts_limit_value() { sed -n 's/^max-rate = "\([0-9]*\)M"$/\1/p' "$TS_CONF" 2>/dev/null; }
+
+_ts_limit() (  # [Mbit/s | off]
+    local want="${1:-}" cur bak
+    _ts_gateway_profile && grep -Fxq 'streams = true' "$TS_CONF" || { _err "仅 Yamabiko 网关支持限速"; return 1; }
+    cur=$(_ts_limit_value)
+    if [[ -z "$want" ]]; then
+        _info "限制网关发往所有客户端的总下载速度，当前$([[ -n "$cur" ]] && echo " $cur Mbit/s" || echo 不限)"
+        _info "单核小机器建议设为满速的 70% 左右。不限制上传和 UDP"
+        read -rp "  总限速 Mbit/s（0 为不限，回车取消）: " want || return 1
+        [[ -n "$want" ]] || return 0
+    fi
+    [[ "$want" == off ]] && want=0
+    [[ "$want" =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( want <= 10000 )) || { _err "请填 1–10000 的整数，或 off"; return 1; }
+    [[ "$want" != "${cur:-0}" ]] || { _info "限速未改变"; return 0; }
+    bak=$(mktemp "$TS_HOME/.limit.XXXXXX") && cp -p "$TS_CONF" "$bak" || return 1
+    trap 'rm -f -- "$bak"' EXIT
+    { grep -v '^max-rate = ' "$bak"; (( want == 0 )) || printf 'max-rate = "%sM"\n' "$want"; } >"$TS_CONF" || {
+        cp -p "$bak" "$TS_CONF"; return 1; }
+    if svc status "$TS_SVC" && ! _ts_start restart; then
+        cp -p "$bak" "$TS_CONF"; _ts_start restart
+        _err "重启未通过检查，已还原原来的限速"; return 1
+    fi
+    if (( want == 0 )); then _ok "已取消限速"; else _ok "所有客户端合计下载不超过 $want Mbit/s"; fi
+)
+
 _ts_status() {
     local pid bin range cur n
     _ts_owned || { _info "Tsubasa 未安装或文件不完整"; return 1; }
@@ -15457,6 +15488,7 @@ _ts_status() {
         else
             _info "旧版单客户端网关（/30），可执行 mb --tsubasa migrate 迁移为多客户端，原客户端无需改动"
         fi
+        n=$(_ts_limit_value); _info "总下载限速：$([[ -n "$n" ]] && echo "$n Mbit/s" || echo 不限)（mb --tsubasa limit 修改）"
         _info "客户端 Yamabiko 建议同为 $cur。协议版本 $(_ts_bin_wire "$TS_HOME/$bin")，不同协议版本之间不能连接"
     fi
     if pid=$(_ts_pid); then
@@ -15893,6 +15925,7 @@ _ts_action() {
         migrate) _ts_migrate ;;
         clients) _ts_client_list ;;
         router) _ts_router "${2:-router}" ;;
+        limit) _ts_limit "${2:-}" ;;
         client-add) _ts_client_add "${2:-}" ;;
         client-del) _ts_client_remove "${2:-}" ;;
         client)
@@ -15938,6 +15971,7 @@ tsubasa_menu() {
         _item 15 "升级到最新版（含加固通道，失败自动回退）"
         _item 16 "旧版单客户端网关迁移为多客户端"
         _item 17 "网关客户端管理（添加 / 移除 / 单独发布）"
+        _item 18 "网关总限速（减轻 CPU 负载）"
         _item 0 "返回"
         read -rp "  请选择: " choice || return 0
         case "$choice" in
@@ -15945,7 +15979,7 @@ tsubasa_menu() {
             4) action=status ;; 5) action=start ;; 6) action=stop ;;
             7) action=restart ;; 8) action=logs ;; 9) action=remove ;;
             10) action=sub ;; 11) action=publish ;; 12) action=unpublish ;; 13) action=sub-off ;;
-            14) action="export" ;; 15) action=upgrade ;; 16) action=migrate ;;
+            14) action="export" ;; 15) action=upgrade ;; 16) action=migrate ;; 18) action=limit ;;
             17)
                 if ! _ts_owned; then _err "尚未安装 Tsubasa"; _pause
                 elif _ts_need_peers; then _ts_clients_menu
@@ -18800,9 +18834,9 @@ case "${1:-}" in
         case "${2:-menu}" in
             menu) tsubasa_menu ;;
             check|status|sub-off|migrate|clients) _ts_action "$2" ;;
-            upgrade|export|publish|unpublish|client|client-add|client-del|router) _ts_action "$2" "${3:-}" ;;
+            upgrade|export|publish|unpublish|client|client-add|client-del|router|limit) _ts_action "$2" "${3:-}" ;;
             sub) _ts_action sub "${3:-}" ;;
-            *) _err "用法: $0 --tsubasa [check|status|upgrade [版本]|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
+            *) _err "用法: $0 --tsubasa [check|status|upgrade [版本]|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|limit [速度|off]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
         esac
         exit $? ;;
     --tslink)
@@ -18867,6 +18901,7 @@ case "${1:-}" in
   --tsubasa publish [名称]  开启或查看某客户端的专用 Yamabiko HTTPS 订阅（默认 default）
   --tsubasa unpublish [名称] 撤销该客户端的专用 Yamabiko 链接
   --tsubasa upgrade [版本]  原地升级 Tsubasa 与加固通道，默认最新版，失败自动回退。协议换代时先提示
+  --tsubasa limit [速度]    网关发往所有客户端的总下载限速（Mbit/s，off 取消）
   --tsubasa migrate         旧版单客户端网关迁移为多客户端（原客户端配置不变）
   --tsubasa clients         列出网关客户端
   --tsubasa client-add 名称 / client-del 名称

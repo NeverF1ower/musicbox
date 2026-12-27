@@ -17,7 +17,7 @@
 #    不在公网线路上丢包，因此不会增加重传。上传限速用 yamabiko 自己的 max-rate
 #═══════════════════════════════════════════════════════════════════════════════
 
-SCRIPT_VER="0.3.10"
+SCRIPT_VER="0.3.12"
 END_MARK="# END tsubasa-openwrt.sh"      # 最后一行，用来确认下载完整
 SCRIPT_URL="https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh"
 
@@ -85,17 +85,19 @@ setting() {  # 键 默认值。不 source 配置文件
 
 #── 节点 ─────────────────────────────────────────────────────────────────────
 # 节点 1 的文件直接放在 $ETC（与单节点版本相同），其余在 $ETC/nodes/<编号>。
-MAX_NODES=8
+MAX_NODES=99      # 可保存的节点数
+MAX_ACTIVE=32     # 同时启用的节点数，每个启用的节点有一个常驻进程
+ALL_IDS=""; _x=1; while [ "$_x" -le "$MAX_NODES" ]; do ALL_IDS="$ALL_IDS $_x"; _x=$((_x + 1)); done
 
 node_dir() { if [ "$1" = 1 ]; then printf '%s\n' "$ETC"; else printf '%s/nodes/%s\n' "$ETC" "$1"; fi; }
 
 # 按显示顺序输出编号。order 文件里没有的排在后面
 nodes() {
     _seen=" "
-    for _x in $(cat "$ORDER" 2>/dev/null) 1 2 3 4 5 6 7 8; do
-        case "$_x" in [1-8]) ;; *) continue ;; esac
+    # 不调用 node_dir，避免每个编号都开一个子 shell
+    for _x in $(cat "$ORDER" 2>/dev/null) $ALL_IDS; do
         case "$_seen" in *" $_x "*) continue ;; esac
-        [ -f "$(node_dir "$_x")/yamabiko.toml" ] || continue
+        case "$_x" in 1) [ -f "$ETC/yamabiko.toml" ] ;; [1-9]|[1-9][0-9]) [ -f "$ETC/nodes/$_x/yamabiko.toml" ] ;; *) false ;; esac || continue
         _seen="$_seen$_x "; printf '%s\n' "$_x"
     done
 }
@@ -105,6 +107,13 @@ save_order() {  # 编号列表
 }
 
 node_count() { nodes | wc -l | tr -d ' '; }
+
+# 停用的节点只保存配置（settings 里 off=1），不运行，也不写进 OpenClash
+active_nodes() {
+    for _y in $(nodes); do grep -qx 'off=1' "$(node_dir "$_y")/settings" 2>/dev/null || printf '%s\n' "$_y"; done
+}
+
+active_count() { active_nodes | wc -l | tr -d ' '; }
 
 use_node() {  # 编号
     N=$1; _nd=$(node_dir "$N")
@@ -121,11 +130,20 @@ each_node() {  # 命令...  按顺序在子 shell 里对每个节点执行，任
     return $_bad
 }
 
+each_active() {  # 同 each_node，只对启用的节点
+    _bad=0
+    for _e in $(active_nodes); do ( use_node "$_e"; "$@" ) || _bad=1; done
+    return $_bad
+}
+
+is_off() { [ "$(setting off 0)" = 1 ]; }
+
 node_name() { printf '%s\n' "$NODE"; }
 quoted_name() { printf '「%s」' "$NODE"; }
 
 node_state() {
-    if [ -f "$ETC/stopped" ]; then printf '已停止'
+    if is_off; then printf '\033[90m已停用\033[0m'
+    elif [ -f "$ETC/stopped" ]; then printf '已停止'
     elif ! listening "$(socks_port)"; then printf '\033[31m未就绪\033[0m'
     elif [ -f "$STATE" ]; then printf '\033[31m不通\033[0m'
     else printf '\033[32m运行中\033[0m'; fi
@@ -315,10 +333,13 @@ need_curl() {
 }
 
 # 直接从 GitHub 取小文件；不通且隧道可用时改经隧道取。校验值绝不经 TR_MIRROR，否则镜像可以同时伪造两者。
+up_port() { ! listening "$(socks_port)" || socks_port; }
+
 fetch_direct() {  # curl 参数...
     curl -fsSL --connect-timeout 10 -m 30 "$@" 2>/dev/null && return 0
-    [ -x "$BIN" ] && listening "$(socks_port)" || return 1
-    curl -fsSL --connect-timeout 10 -m 30 --socks5-hostname "127.0.0.1:$(socks_port)" "$@" 2>/dev/null
+    [ -x "$BIN" ] || return 1
+    _sp=$(each_active up_port | head -n 1)
+    [ -n "$_sp" ] && curl -fsSL --connect-timeout 10 -m 30 --socks5-hostname "127.0.0.1:$_sp" "$@" 2>/dev/null
 }
 
 latest_rel() {
@@ -383,6 +404,7 @@ start_service() {
     [ -x "$BIN" ] || return 1
     for conf in "$ETC/yamabiko.toml" "$ETC"/nodes/*/yamabiko.toml; do
         [ -f "\$conf" ] || continue
+        grep -qx 'off=1' "\${conf%/*}/settings" 2>/dev/null && continue
         id="\${conf%/yamabiko.toml}"; id="\${id##*/}"
         case "\$id" in [0-9]*) ;; *) id=1 ;; esac
         procd_open_instance "node\$id"
@@ -416,7 +438,7 @@ wait_listen() {
 
 # 有一个节点在监听即可。其余的可能只是对应的 VPS 连不上
 any_listen() {
-    for _e in $(nodes); do ( use_node "$_e"; wait_listen ) && return 0; done
+    for _e in $(active_nodes); do ( use_node "$_e"; wait_listen ) && return 0; done
     return 1
 }
 
@@ -458,8 +480,8 @@ do_watchdog() {
     "$INIT" enabled 2>/dev/null || return 0
     [ ! -f "$ETC/stopped" ] || return 0
     # 其他程序清空过防火墙规则时补回限速
-    [ -z "$(each_node limit_rules)" ] || nft list table inet "$NFT_TABLE" >/dev/null 2>&1 || apply_limits
-    for _e in $(nodes); do ( use_node "$_e"; watch_node ) & done
+    [ -z "$(each_active limit_rules)" ] || nft list table inet "$NFT_TABLE" >/dev/null 2>&1 || apply_limits
+    for _e in $(active_nodes); do ( use_node "$_e"; watch_node ) & done
     wait
 }
 
@@ -511,7 +533,7 @@ limit_rules() {
 }
 
 apply_limits() {
-    _rules=$(each_node limit_rules)
+    _rules=$(each_active limit_rules)
     if ! has nft; then
         [ -z "$_rules" ] || { err "系统没有 nft（OpenWrt 22.03 起自带），下载限速和新连接限制不可用"; return 1; }
         return 0
@@ -578,7 +600,7 @@ do_limit() {  # [序号|all] [off | down= up= conn= paths=]
         [ "$V_paths" = "$(sed -n 's/^paths = //p' "$CONF")" ] || set_setting paths "$V_paths"
         _old_conf=$(cat "$CONF"); tune_conf "$CONF" || return 1
         # 上传限速和 paths 写在配置里，改动后要重启该节点。下载和连接限制立即生效
-        if [ "$_old_conf" != "$(cat "$CONF")" ] && [ ! -f "$ETC/stopped" ]; then
+        if [ "$_old_conf" != "$(cat "$CONF")" ] && [ ! -f "$ETC/stopped" ] && ! is_off; then
             info "正在重启节点「$NODE」"; restart_node; sleep 1; wait_listen || warn "节点「$NODE」没有就绪，请稍后查看状态"
         fi
         ok "「$NODE」$(limit_text)，paths $V_paths"
@@ -589,7 +611,7 @@ do_limit() {  # [序号|all] [off | down= up= conn= paths=]
 #── OpenClash ────────────────────────────────────────────────────────────────
 print_manual_node() {
     printf '\n  请在 OpenClash 使用的配置里手动加入：\n\n  proxies:\n' >&2
-    each_node manual_line
+    each_active manual_line
     printf '\n  再把它们加进需要的策略组。\n' >&2
 }
 
@@ -625,8 +647,8 @@ oc_payload() { printf "{'name' => '%s', 'type' => 'socks5', 'server' => '127.0.0
 
 oc_write_last() {  # 策略组
     # 正则里把名称中的特殊字符写成 .，避免转义在各版本 OpenClash 中的差异
-    _rx="(?:$(each_node node_name | sed 's/[][().*+?^{}|/]/./g' | tr '\n' '|' | sed 's/|$//'))"
-    _pl=$(each_node oc_payload); _pl=${_pl%, }
+    _rx="(?:$(each_active node_name | sed 's/[][().*+?^{}|/]/./g' | tr '\n' '|' | sed 's/|$//'))"
+    _pl=$(each_active oc_payload); _pl=${_pl%, }
     if [ -n "$1" ]; then _cond="g['name'] == '$1'"; else _cond="g['type'] == 'select'"; fi
     printf '[Overwrite]\n'
     printf 'ruby_merge_hash "$CONFIG_FILE" "[%s]" "%s"\n' "'proxy-providers'" \
@@ -640,9 +662,9 @@ oc_write_last() {  # 策略组
 oc_write_plain() {  # 策略组。内核不支持 inline 时的写法，会排在订阅节点之前
     if [ -n "$1" ]; then _where="name: '$1'"; else _where="type: select"; fi
     printf '[YAML]\nproxies+:\n'
-    each_node oc_plain_proxy
+    each_active oc_plain_proxy
     printf 'proxy-groups*:\n  where:\n    %s\n  set:\n    proxies+:\n' "$_where"
-    each_node oc_plain_name
+    each_active oc_plain_name
 }
 
 oc_plain_proxy() { printf "  - name: '%s'\n    type: socks5\n    server: 127.0.0.1\n    port: %s\n    udp: true\n" "$NODE" "$(socks_port)"; }
@@ -657,7 +679,7 @@ oc_attach() {  # 策略组
         printf '%s\n# group=%s\n# 新增本机节点并放到策略组最后，不改变任何组当前的选择\n' "$MARK" "$_g"
         if [ "$_last" = yes ]; then oc_write_last "$_g"; else oc_write_plain "$_g"; fi
         # 服务器是域名时排除 fake-ip，否则 yamabiko 会解析到假地址
-        _doms=$(each_node oc_domains | sort -u)
+        _doms=$(each_active oc_domains | sort -u)
         if [ -n "$_doms" ]; then
             [ "$_last" = no ] || printf '[YAML]\n'
             printf 'dns:\n  fake-ip-filter+:\n%s\n' "$_doms"
@@ -668,8 +690,8 @@ oc_attach() {  # 策略组
     uci set "$_s=config_overwrite" && uci set "$_s.name=$OC_MOD_NAME" && uci set "$_s.type=file" &&
         uci set "$_s.enable=1" && uci set "$_s.order=90" && uci add_list "$_s.config=all" &&
         uci commit openclash || { err "写入 OpenClash 设置失败"; return 1; }
-    if [ -n "$_g" ]; then ok "已接入 OpenClash：节点$(each_node quoted_name)加入策略组「$_g」"
-    else ok "已接入 OpenClash：节点$(each_node quoted_name)加入所有手动选择（select）策略组"; fi
+    if [ -n "$_g" ]; then ok "已接入 OpenClash：节点$(each_active quoted_name)加入策略组「$_g」"
+    else ok "已接入 OpenClash：节点$(each_active quoted_name)加入所有手动选择（select）策略组"; fi
     [ "$_last" = yes ] || warn "OpenClash 内核缺失或版本较旧，节点可能排在订阅节点前面。更新内核后重新执行 $NAME openclash"
 }
 
@@ -696,12 +718,62 @@ do_rename() {  # [序号] [新名称]
     if [ -n "${1:-}" ]; then parse_name "$1" || return 1; else ask_name; fi
     _old="$NODE"; NODE="$N_NAME"
     write_settings "$(socks_port)" "$NODE" || return 1
-    if ! oc_attached; then ok "节点名称：$NODE"; return 0; fi
+    if ! oc_attached || is_off; then ok "节点名称：$NODE"; return 0; fi
     if ! oc_has_modules || ! oc_attach "$(oc_group)"; then
         NODE="$_old"; write_settings "$(socks_port)" "$NODE"; err "未能更新 OpenClash，名称保持 $NODE"; return 1
     fi
     [ "$_old" = "$NODE" ] || info "改名后，正在使用「$_old」的策略组会回到组内第一个节点，请重新选择"
     oc_restart
+}
+
+do_switch() {  # on|off|toggle [序号...]
+    need_installed || return 1
+    _act="$1"; shift; _sel="$*"
+    if [ -z "$_sel" ]; then
+        each_node node_line
+        case "$_act" in
+            on) _hint="启用哪些节点" ;; off) _hint="停用哪些节点" ;;
+            *) _hint="切换哪些节点（启用的会停用，停用的会启用）" ;;
+        esac
+        printf '  %s，可输入多个序号，用空格隔开，如 2 3（回车取消）: ' "$_hint" >&2
+        read -r _sel || _sel=""
+        [ -n "$_sel" ] || { info "已取消"; return 0; }
+    fi
+    _run=$(active_count); _on=""; _off=""; _got=" "
+    for _q in $_sel; do
+        _w=$(node_at "$_q") || { err "没有序号为 $_q 的节点"; return 1; }
+        case "$_got" in *" $_w "*) continue ;; esac
+        _got="$_got$_w "
+        if active_nodes | grep -Fxq "$_w"; then [ "$_act" = on ] || _off="$_off $_w"
+        else [ "$_act" = off ] || _on="$_on $_w"; fi
+    done
+    [ -n "$_on$_off" ] || { info "没有需要改变的节点"; return 0; }
+    # shellcheck disable=SC2086
+    _tot=$((_run + $(set -- $_on; echo $#) - $(set -- $_off; echo $#)))
+    [ "$_tot" -ge 1 ] || { err "至少要保留一个启用的节点。全部停止请用 $NAME stop"; return 1; }
+    [ "$_tot" -le "$MAX_ACTIVE" ] || { err "最多同时启用 $MAX_ACTIVE 个节点"; return 1; }
+    if [ -n "$_on" ] && ! memory_enough "$_tot" "$_run"; then
+        warn "可用内存 $_av MB 偏少，全部节点同时启动时可能不够用"
+        ask_yes "仍然启用?" || return 0
+    fi
+    for _id in $_on $_off; do
+        use_node "$_id"; rm -f "$STATE"
+        case " $_on " in *" $_id "*) set_setting off 0 ;; *) set_setting off 1; ok "已停用「$NODE」，名称、密钥和限速都保留" ;; esac
+    done
+    if [ -f "$ETC/stopped" ]; then
+        info "服务处于停止状态，执行 $NAME start 后生效"
+    else
+        "$INIT" start   # procd 只增减有变化的进程，其他节点不断线
+        for _id in $_on; do
+            use_node "$_id"
+            if wait_listen && probe_wait 25; then ok "已启用「$NODE」，隧道已连通"
+            else warn "已启用「$NODE」，但暂时连不上，请稍后用 $NAME status 查看"; fi
+        done
+    fi
+    if oc_attached; then
+        [ -z "$_off" ] || info "正在使用已停用节点的策略组会回到组内第一个节点"
+        do_openclash "$(oc_group)"
+    fi
 }
 
 do_order() {  # [新顺序]，如 3 1 2
@@ -743,13 +815,13 @@ do_openclash_off() {
     oc_attached || { info "未接入 OpenClash"; return 0; }
     rm -f "$OC_MOD"
     if has uci; then uci -q delete "openclash.$OC_MOD_NAME" && uci commit openclash; fi
-    ok "已从 OpenClash 移除节点$(each_node quoted_name)"
+    ok "已从 OpenClash 移除节点$(each_active quoted_name)"
     [ "${1:-}" = quiet ] || oc_restart
 }
 
 #── 安装 / 更新 / 卸载 ───────────────────────────────────────────────────────
 rollback_install() {  # 备份目录 fresh|replace|add
-    [ ! -x "$INIT" ] || "$INIT" stop >/dev/null 2>&1
+    [ ! -x "$INIT" ] || [ "$2" = add ] || "$INIT" stop >/dev/null 2>&1
     case "$2" in
         replace)
             cp -p "$1/old/yamabiko" "$BIN"; cp -p "$1/old/yamabiko.toml" "$CONF"
@@ -768,13 +840,17 @@ rollback_install() {  # 备份目录 fresh|replace|add
     esac
 }
 
+# 每个节点平时约占 15 MB，启动时为计算密钥短暂用到约 75 MB，而服务重启时所有节点同时启动
+memory_enough() {  # 启用后的总数 现在运行的数量
+    _av=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' "${TR_MEMINFO:-/proc/meminfo}" 2>/dev/null)
+    [ -z "$_av" ] || [ $(($1 * 75 - $2 * 15)) -le "$_av" ]
+}
+
 free_node() {  # 第一个空编号
-    _x=1
-    while [ "$_x" -le "$MAX_NODES" ]; do
+    for _x in $ALL_IDS; do
         [ -f "$(node_dir "$_x")/yamabiko.toml" ] || { printf '%s\n' "$_x"; return 0; }
-        _x=$((_x + 1))
     done
-    err "最多 $MAX_NODES 个节点"; return 1
+    err "最多保存 $MAX_NODES 个节点"; return 1
 }
 
 port_taken() {  # 端口。被其他节点登记或已被监听
@@ -800,7 +876,14 @@ choose_mode() {
     printf '  1 添加为新节点（默认）  2 替换现有节点  0 取消: ' >&2
     read -r _k || _k=0
     case "${_k:-1}" in
-        1) MODE=add; _e=$(free_node) || return 1; use_node "$_e" ;;
+        1) MODE=add; _e=$(free_node) || return 1
+           _ac=$(active_count)
+           [ "$_ac" -lt "$MAX_ACTIVE" ] || { err "已启用 $_ac 个节点，达到上限。请先停用一个：$NAME off"; return 1; }
+           if ! memory_enough $((_ac + 1)) "$_ac"; then
+               warn "可用内存 $_av MB 偏少，全部节点同时启动时可能不够用"
+               ask_yes "仍然添加?" || return 1
+           fi
+           use_node "$_e" ;;
         2) MODE=replace; pick_node "替换哪个节点" || return 1 ;;
         *) info "已取消"; return 1 ;;
     esac
@@ -849,8 +932,11 @@ do_install() {
             cp -p "$BIN" "$_t/old/yamabiko" && cp -p "$CONF" "$_t/old/yamabiko.toml" &&
                 cp -p "$SETTINGS" "$_t/old/settings" || return 1
         fi
-        [ "$(node_count)" = 1 ] && [ "$MODE" = replace ] || info "服务即将重启，现有节点会断开几秒"
-        "$INIT" stop >/dev/null 2>&1
+        # 添加时不停服务：procd 只启动新增的进程，已有节点不断线
+        if [ "$MODE" = replace ]; then
+            [ "$(active_count)" -le 1 ] || info "服务即将重启，所有节点会断开几秒"
+            "$INIT" stop >/dev/null 2>&1
+        fi
     fi
 
     mkdir -p "$LIB" "$ETC" "$R/usr/bin" "${CONF%/*}" || return 1
@@ -859,7 +945,7 @@ do_install() {
     chmod 755 "$SELF"
     NODE="$N_NAME"
     # 密钥只有 root 和服务所在的组可读
-    if ! { write_settings "$_p" "$NODE" && (umask 077; write_conf "$_t/conf" "$_p") && tune_conf "$_t/conf" &&
+    if ! { write_settings "$_p" "$NODE" && set_setting off 0 && (umask 077; write_conf "$_t/conf" "$_p") && tune_conf "$_t/conf" &&
            { cmp -s "$_t/yamabiko" "$BIN" || { cp "$_t/yamabiko" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN"; }; } &&
            cp "$_t/conf" "$CONF" && chown root:nogroup "$ETC" "$CONF" && chmod 750 "$ETC" && chmod 640 "$CONF" &&
            { [ "$N" = 1 ] || { chown root:nogroup "$ETC/nodes" "${CONF%/*}" && chmod 750 "$ETC/nodes" "${CONF%/*}"; }; } &&
@@ -901,9 +987,12 @@ do_del() {  # [序号]
     need_installed || return 1
     if [ "$(node_count)" = 1 ]; then info "只有一个节点。全部移除请用 $NAME uninstall，换 VPS 请用 $NAME install"; return 1; fi
     pick_node "删除哪个节点" "${1:-}" || return 1
-    ask_yes "删除节点「$NODE」（$(conf_server)）及其密钥? 其他节点会断开几秒" || return 0
+    if [ "$(active_nodes)" = "$N" ]; then err "其他节点都已停用，请先启用一个再删除「$NODE」：$NAME on"; return 1; fi
+    # 删除节点 1 时由另一个节点补位，需要整体重启；其余情况 procd 只结束这一个进程
+    _note=""; [ "$N" != 1 ] || _note=" 其他节点会断开几秒"
+    ask_yes "删除节点「$NODE」（$(conf_server)）及其密钥?$_note" || return 0
     _gone="$NODE"
-    [ -f "$ETC/stopped" ] || "$INIT" stop >/dev/null 2>&1
+    [ "$N" != 1 ] || [ -f "$ETC/stopped" ] || "$INIT" stop >/dev/null 2>&1
     _ord=$(nodes | grep -Fxv "$N")
     rm -f "$CONF" "$SETTINGS" "$STATE"
     if [ "$N" = 1 ]; then
@@ -989,7 +1078,7 @@ do_update() {  # [版本]，默认最新版
     trap "rm -rf '$_t'" EXIT INT TERM
     fetch_bin "$_t" "$_want" || { info "现有服务未改动"; return 1; }
     # 更新前本来就不通，则更新后不通不算新版本的问题
-    _was=no; _up=$(each_node probe_id)
+    _was=no; _up=$(each_active probe_id)
     [ -z "$_up" ] || _was=yes
     if [ "$(bin_wire)" != "$(bin_wire "$_t/yamabiko")" ] && [ "$_was" = yes ]; then
         err "$_want 换了新协议，而现在有节点是通的，说明对应的 VPS 仍是旧协议。现在更新会断线，已取消"
@@ -1004,7 +1093,7 @@ do_update() {  # [版本]，默认最新版
         each_node clear_state
         ok "yamabiko $_cur → $_want"
         if [ "$_was" = no ]; then
-            if each_node probe_wait 25; then ok "隧道已恢复连通"
+            if each_active probe_wait 25; then ok "隧道已恢复连通"
             else warn "更新后仍不通。请确认 VPS 上的 Tsubasa 也是同一代版本（mb --tsubasa status）"; fi
         fi
         return 0
@@ -1032,7 +1121,7 @@ do_uninstall() {
     [ "$_oc" = no ] || oc_restart
 }
 
-do_test() { need_installed && each_node test_node; }
+do_test() { need_installed && each_active test_node; }
 
 test_node() {
     if probe; then
@@ -1050,7 +1139,7 @@ test_node() {
 
 do_status() {
     need_installed || return 1
-    info "脚本 $SCRIPT_VER，yamabiko $(bin_version)（协议版本 $(bin_wire)），共 $(node_count) 个节点"
+    info "脚本 $SCRIPT_VER，yamabiko $(bin_version)（协议版本 $(bin_wire)），保存了 $(node_count) 个节点，启用 $(active_count) 个"
     each_node node_line
     if [ -f "$ETC/stopped" ]; then warn "已手动停止"; else do_test; fi
     if grep -q "$CRON_TAG\$" "$CRON" 2>/dev/null; then ok "看门狗已开启"; else warn "看门狗未开启"; fi
@@ -1067,7 +1156,7 @@ do_service() {
         start|restart)
             rm -f "$ETC/stopped"; each_node clear_state; "$INIT" enable; "$INIT" "$1"
             any_listen || { err "启动失败，请查看日志"; return 1; }
-            sleep 2; _down=$(each_node down_nodes)
+            sleep 2; _down=$(each_active down_nodes)
             if [ -z "$_down" ]; then ok "已启动"; else warn "已启动，但节点$_down没有就绪，可能是 VPS 连不上。稍后用 $NAME status 查看"; fi ;;
     esac
 }
@@ -1078,6 +1167,7 @@ usage() {
   install [接入码]     安装。已安装时添加另一台 VPS，或更换现有节点的接入码
                        （接入码在 VPS 上用 mb --tsubasa router 获取，每台 VPS 各取一个）
   del [序号]           删除一个节点
+  on | off [序号...]   启用或停用节点。停用的只保存，不运行，不占内存
   rename [序号] [名称] 修改节点名称，可带国旗（:us: 会换成 🇺🇸）
   order [新顺序]       调整节点顺序，如 order 3 1 2
   limit [序号|all] [down=100 up=20 conn=100 paths=2 | off]
@@ -1131,6 +1221,7 @@ menu() {
    9 重启 / 停止 / 启动
   10 查看日志
   11 卸载
+  12 启用 / 停用节点
    0 退出
 EOF
         printf '  请选择: ' >&2
@@ -1150,6 +1241,7 @@ EOF
             9) ( menu_service ) ;;
             10) ( do_logs ) ;;
             11) ( do_uninstall ) ;;
+            12) ( do_switch toggle ) ;;
             0) return 0 ;;
             '') continue ;;
             *) err "无效选择" ;;
@@ -1169,6 +1261,7 @@ case "${1:-menu}" in
     openclash) need_root; sync_self; do_openclash "${2:-}" ;;
     rename) need_root; sync_self; shift; do_rename "$@" ;;
     order) need_root; sync_self; shift; do_order "$@" ;;
+    on|off) need_root; sync_self; _c=$1; shift; do_switch "$_c" "$@" ;;
     limit) need_root; sync_self; shift; do_limit "$@" ;;
     limits) apply_limits ;;
     sync) need_root; sync_self ;;

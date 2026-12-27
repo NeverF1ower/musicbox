@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.10 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.12 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,13 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.12
+#    • 路由器客户端：节点可单独启用 / 停用，停用的只保存不运行；添加、删除、启停时其他节点不断线
+#
+#  v0.3.11
+#    • 路由器客户端：节点上限由 8 个提高到 32 个，内存偏少时添加前会提醒
+#    • 网关总限速的提示改得更清楚
 #
 #  v0.3.10
 #    • 路由器客户端：修复缺少 cksum 命令时，上传限速和 paths 改动后不重启节点、因而不生效的问题
@@ -121,7 +128,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.10"
+readonly VERSION="0.3.12"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router+ts-latest"
@@ -15458,7 +15465,7 @@ _ts_limit() (  # [Mbit/s | off]
     cur=$(_ts_limit_value)
     if [[ -z "$want" ]]; then
         _info "限制网关发往所有客户端的总下载速度，当前$([[ -n "$cur" ]] && echo " $cur Mbit/s" || echo 不限)"
-        _info "单核小机器建议设为满速的 70% 左右。不限制上传和 UDP"
+        _info "单核小机器建议设为满速的 70% 左右。限制网页、视频、下载等 TCP 流量，不限制上传，也不限制游戏、语音等 UDP 流量"
         read -rp "  总限速 Mbit/s（0 为不限，回车取消）: " want || return 1
         [[ -n "$want" ]] || return 0
     fi

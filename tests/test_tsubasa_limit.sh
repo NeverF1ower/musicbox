@@ -71,6 +71,38 @@ do_rename 1 三 </dev/null 2>/dev/null; use_node 3; [ "$(setting name)" = 三 ] 
 printf 'y\n' | do_del 2 >/dev/null 2>&1; [ "$(each_node node_name | tr '\n' ' ')" = "三 X " ] || die "delete by position keeps the order"
 use_node 1; [ -f "$CONF" ] || die "node 1 slot must be filled"
 
+# 超过 9 个节点：两位数编号的排序、选取、上限和内存提醒
+rm -rf "$ETC/nodes" "$ORDER"; i=2; while [ $i -le 32 ]; do use_node $i; mkdir -p "${CONF%/*}"; write_conf "$CONF" $((17890 + i)); write_settings $((17890 + i)) "M$i"; i=$((i + 1)); done
+[ "$(node_count)" = 32 ] && [ "$(node_at 12)" = 12 ] && [ "$(nodes | tail -n 1)" = 32 ] || die "32 nodes"
+[ "$(free_node)" = 33 ] || die "33rd node can be saved"
+( MAX_NODES=32; ALL_IDS=$(seq 1 32); free_node >/dev/null 2>&1 ) && die "storage limit not enforced"
+save_order "12 2 1"; [ "$(nodes | head -n 4 | tr '\n' ' ')" = "12 2 1 3 " ] && [ "$(node_count)" = 32 ] || die "two-digit order"
+printf 'y\n' | do_del 1 >/dev/null 2>&1; [ "$(nodes | head -n 2 | tr '\n' ' ')" = "2 1 " ] && [ "$(free_node)" = 12 ] || die "delete a two-digit node"
+save_order "100 099 x 1"; [ "$(nodes | head -n 1)" = 1 ] && [ "$(node_count)" = 31 ] || die "junk in the order file"
+TR_MEMINFO="$TR_TEST_ROOT/mem"; echo 'MemAvailable:  409600 kB' >"$TR_MEMINFO"
+memory_enough 5 4 && ! memory_enough 12 11 || die "memory check"
+unset TR_MEMINFO
+
+# 启用 / 停用：停用的节点保存但不运行、不限速、不进 OpenClash，且只增减有变化的进程
+rm -rf "$ETC/nodes" "$ORDER"; for i in 2 3; do use_node $i; mkdir -p "${CONF%/*}"; write_conf "$CONF" $((17890 + i)); write_settings $((17890 + i)) "M$i"; set_setting down 10; done
+use_node 1; NM1=$(node_name)
+printf '#!/bin/sh\n%s\necho "$1" >>"%s/svc"\nexit 0\n' "$MARK" "$TR_TEST_ROOT" >"$INIT"; chmod 755 "$INIT"; probe_wait() { return 0; }
+oc_attached() { return 0; }; oc_has_modules() { return 0; }; do_openclash() { echo "$1" >>"$TR_TEST_ROOT/oc"; }
+do_switch off 2 </dev/null 2>/dev/null || die "disable"
+[ "$(active_nodes | tr '\n' ' ')" = "1 3 " ] && [ "$(node_count)" = 3 ] || die "disabled node must stay saved"
+[ "$(cat "$TR_TEST_ROOT/svc")" = start ] && [ -f "$TR_TEST_ROOT/oc" ] || die "must use start only, and refresh OpenClash"
+each_active oc_payload | grep -q M2 && die "disabled node in OpenClash"
+apply_limits; [ "$(grep -c sport "$TR_TEST_ROOT/nft")" = 1 ] || die "disabled node still limited"
+use_node 2; [ "$(setting down)" = 10 ] && [ "$(node_state | sed 's/[^已停用]//g')" = 已停用 ] || die "settings of a disabled node"
+write_settings 17892 M2x; is_off || die "rename enabled the node"; port_taken 17892 || true
+do_switch off 1 3 </dev/null 2>/dev/null && die "last node disabled"; [ "$(active_count)" = 2 ] || die "partial disable"
+printf '2 3\n' | do_switch toggle >/dev/null 2>&1; [ "$(active_nodes | tr '\n' ' ')" = "1 2 " ] || die "toggle several"
+do_switch on 9 </dev/null 2>/dev/null && die "unknown node accepted"
+do_switch on 2 </dev/null 2>/dev/null; [ "$(grep -c . "$TR_TEST_ROOT/svc")" = 2 ] || die "no-op must not touch the service"
+( MAX_ACTIVE=2; do_switch on 3 </dev/null 2>/dev/null ) && die "active limit"
+do_switch off 2 </dev/null 2>/dev/null; printf 'y\n' | do_del 1 >/dev/null 2>&1 && die "deleted the only active node"; [ "$(node_count)" = 3 ] || die "node lost"
+write_init "$TR_TEST_ROOT/init"; grep -q "off=1" "$TR_TEST_ROOT/init" || die "service must skip disabled nodes"
+
 # 快捷命令：不覆盖别人的 tsu
 link_menu; menu_linked || die "tsu link"; unlink_menu; [ ! -e "$MENU_LINK" ] || die "unlink"
 echo mine >"$MENU_LINK"; link_menu 2>/dev/null; unlink_menu; [ "$(cat "$MENU_LINK")" = mine ] || die "foreign tsu touched"; rm "$MENU_LINK"

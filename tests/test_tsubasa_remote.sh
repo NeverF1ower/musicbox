@@ -64,8 +64,8 @@ for i in 1 2 3; do use_node $i; C_SERVER="192.0.2.$i:1"; write_conf "$CONF" $((1
 save_latest - 313.91
 st() { printf '%s\ntsubasa=%s\nstate=%s\nnote=%s\n' "$2" "$3" "$4" "$5" >"$V/vps.$1"; }
 st 17891 200 313.05 idle; st 17892 200 313.91 idle
-out=$(do_vps show 2>&1); echo "$out" | grep -q 'N1.*313.05.*有新版 313.91' || die "outdated: $out"
-echo "$out" | grep -q 'N2.*313.91.*已是最新' || die "latest"; echo "$out" | grep -q '「N3」查不到版本' || die "hint"
+out=$(do_vps show 2>&1); echo "$out" | grep -q 'N1 .*313.05 可升级' || die "outdated: $out"
+echo "$out" | grep -q 'N2 .*313.91' || die "latest"; echo "$out" | grep -q '「N3」查不到版本' || die "hint"
 grep -q "$3" "$V/log" && die "the key itself must not be sent"; grep -q "X-Musicbox-Token: $4\$" "$V/log" || die "token differs from the server's"
 use_node 1; [ "$(vps_ver)" = 313.05 ] || die "cache"
 sed -i 's/192.0.2.1/192.0.2.9/' "$CONF"; vps_ver && die "cache of a replaced VPS used"; sed -i 's/192.0.2.9/192.0.2.1/' "$CONF"
@@ -78,6 +78,14 @@ echo "$out" | grep -q '「N1」313.05 → 313.91' && echo "$out" | grep -q '「N
 st 17891 403 ''; out=$(do_vps upgrade 1 2>&1) && die "403 accepted"; echo "$out" | grep -q '没有允许这台路由器' || die "403 text"
 # 对端返回的控制字符不能进入终端
 st 17891 200 313.91 failed "$(printf 'x\033[2Jy')"; use_node 1; vps_call GET /status; [ "$V_NOTE" = 'x[2Jy' ] || die "control characters: $V_NOTE"
+# 表格：国旗换成代码，各行等宽，窄窗口省去后面的列
+(
+    use_node 1; write_settings 17891 '🇺🇸 美国'; T=$(show_nodes 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+    printf '%s\n' "$T" | grep -q '| US 美国 | .* | 192.0.2.1:1 |$' || die "table row: $T"
+    printf '%s\n' "$T" | grep -q '| N3      |' || die "table padding: $T"
+    term_cols() { echo 50; }; T=$(show_nodes 2>&1); printf '%s\n' "$T" | grep -q 服务器 && die "narrow window"
+    printf '%s\n' "$T" | grep -q '节点.*Tsubasa' || die "narrow window lost the main columns"
+) || exit 1
 use_node 3; set_setting off 1; : >"$V/log"; do_vps show >/dev/null 2>&1; grep -q 17893 "$V/log" && die "queried a disabled node"
 do_vps upgrade 3 2>/dev/null && die "disabled node upgraded"; do_vps upgrade 9 2>/dev/null && die "bad index accepted"
 exit 0

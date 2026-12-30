@@ -17,7 +17,7 @@
 #    不在公网线路上丢包，因此不会增加重传。上传限速用 yamabiko 自己的 max-rate
 #═══════════════════════════════════════════════════════════════════════════════
 
-SCRIPT_VER="0.3.17"
+SCRIPT_VER="0.3.18"
 END_MARK="# END tsubasa-openwrt.sh"      # 最后一行，用来确认下载完整
 SCRIPT_URL="https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh"
 
@@ -152,10 +152,53 @@ node_state() {
     else printf '\033[32m运行中\033[0m'; fi
 }
 
-node_line() {
-    printf '  %s. %s   %b\n' "$POS" "$NODE" "$(node_state)" >&2
-    printf '     127.0.0.1:%s → %s   %s\n' "$(socks_port)" "$(conf_server)" "$(limit_text)" >&2
-    is_off || printf '     VPS 上的 Tsubasa %b\n' "$(vps_text)" >&2
+node_row() {  # 表格的一行，字段用制表符隔开
+    _lt=$(limit_text | sed 's/≤//g; s/ · / /g'); [ "$_lt" != 不限速 ] || _lt=不限
+    printf '%s\t%s\t%b\t%b\t%s\t%s\t%s\n' "$POS" "$NODE" "$(node_state)" "$(vps_text)" "$(socks_port)" "$_lt" "$(conf_server)"
+}
+
+term_cols() { { stty size </dev/tty; } 2>/dev/null | awk '{print $2}'; }   # 没有 stty 时为空
+
+# 按显示宽度对齐的表格。逐字节解析 UTF-8，不依赖系统语言设置（OpenWrt 的 awk 按字节处理）。
+# 边框只用 ASCII：制表符号和 ≤ 在一些中文字体里占两格，会错位。
+# 国旗换成两位国家代码：很多 SSH 终端显示不了国旗，宽度也不一致。窗口太窄时省去后面的列。
+show_nodes() {
+    _tw=$(term_cols)
+    { printf '#\t节点\t状态\tTsubasa\t本机端口\t限速\t服务器\n'; each_node node_row; } | LC_ALL=C awk -F '\t' -v cols="${_tw:-0}" '
+        function scan(s,   n, i, c, k, cp) {   # 结果：W 显示宽度，T 换掉国旗后的文字
+            W = 0; T = ""; n = length(s)
+            for (i = 1; i <= n; i += k) {
+                c = ord[substr(s, i, 1)]; k = 1
+                if (c == 27) {                 # 颜色代码不占宽度
+                    while (i + k <= n && substr(s, i + k, 1) != "m") k++
+                    k++; T = T substr(s, i, k); continue
+                }
+                if (c >= 240) { k = 4; cp = c - 240 } else if (c >= 224) { k = 3; cp = c - 224 }
+                else if (c >= 192) { k = 2; cp = c - 192 } else cp = c
+                for (c = 1; c < k; c++) cp = cp * 64 + ord[substr(s, i + c, 1)] - 128
+                if (cp >= 127462 && cp <= 127487) { T = T sprintf("%c", cp - 127397); W++; continue }
+                T = T substr(s, i, k)
+                if ((cp >= 768 && cp <= 879) || (cp >= 8203 && cp <= 8207) || (cp >= 65024 && cp <= 65039) || cp >= 917504) continue
+                W += ((cp >= 4352 && cp <= 4447) || (cp >= 11904 && cp <= 42191) || (cp >= 44032 && cp <= 55203) ||
+                      (cp >= 63744 && cp <= 64255) || (cp >= 65072 && cp <= 65135) || (cp >= 65280 && cp <= 65376) ||
+                      (cp >= 65504 && cp <= 65510) || index(" 9889 9989 10024 10060 10067 10068 10071 11088 11093 ", " " cp " ") || (cp >= 126976 && cp <= 262141)) ? 2 : 1
+            }
+        }
+        function rep(s, n,   r) { r = ""; while (n-- > 0) r = r s; return r }
+        function rule(   j, o) { o = "+"; for (j = 1; j <= nc; j++) o = o rep("-", w[j] + 2) "+"; printf "  %s\n", o }
+        BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i }
+        { for (j = 1; j <= 7; j++) { scan($j); t[NR, j] = T; d[NR, j] = W; if (W > w[j]) w[j] = W } }
+        END {
+            for (nc = 7; nc > 4; nc--) { tot = 3; for (j = 1; j <= nc; j++) tot += w[j] + 3; if (cols + 0 < 20 || tot <= cols) break }
+            rule()
+            for (i = 1; i <= NR; i++) {
+                o = ""
+                for (j = 1; j <= nc; j++) o = o "| " t[i, j] rep(" ", w[j] - d[i, j]) " "
+                printf "  %s|\n", o
+                if (i == 1) rule()
+            }
+            rule()
+        }' >&2
 }
 
 node_at() {  # 显示序号 -> 编号
@@ -167,7 +210,7 @@ pick_node() {  # 提示语 [序号]。只有一个节点时直接选中
     if [ "$(node_count)" = 1 ]; then use_node "$(nodes)"; return 0; fi
     _k="${2:-}"
     if [ -z "$_k" ]; then
-        each_node node_line
+        show_nodes
         printf '  %s（序号，回车取消）: ' "$1" >&2
         read -r _k || _k=""
         [ -n "$_k" ] || { info "已取消"; return 1; }
@@ -588,7 +631,7 @@ do_limit() {  # [序号|all] [off | down= up= conn= paths= transport=]
     need_installed || return 1
     _tg="${1:-}"; [ $# = 0 ] || shift
     if [ -z "$_tg" ] && [ "$(node_count)" -gt 1 ]; then
-        each_node node_line
+        show_nodes
         printf '  设置哪个节点（序号，a 表示全部，回车取消）: ' >&2
         read -r _tg || _tg=""
         [ -n "$_tg" ] || { info "已取消"; return 0; }
@@ -764,7 +807,7 @@ do_switch() {  # on|off|toggle [序号...]
     need_installed || return 1
     _act="$1"; shift; _sel="$*"
     if [ -z "$_sel" ]; then
-        each_node node_line
+        show_nodes
         case "$_act" in
             on) _hint="启用哪些节点" ;; off) _hint="停用哪些节点" ;;
             *) _hint="切换哪些节点（启用的会停用，停用的会启用）" ;;
@@ -816,7 +859,7 @@ do_order() {  # [新顺序]，如 3 1 2
     [ "$_n" -gt 1 ] || { info "只有一个节点，不需要排序"; return 0; }
     _new="$*"
     if [ -z "$_new" ]; then
-        each_node node_line
+        show_nodes
         printf '  按想要的顺序输入序号，用空格隔开，如 %s（回车取消）: ' "$(nodes | sed -n '=' | sort -rn | tr '\n' ' ' | sed 's/ $//')" >&2
         read -r _new || _new=""
         [ -n "$_new" ] || { info "已取消"; return 0; }
@@ -906,7 +949,7 @@ choose_mode() {
         return 0
     fi
     info "路由器上已有 $(node_count) 个节点："
-    each_node node_line
+    show_nodes
     printf '  1 添加为新节点（默认）  2 替换现有节点  0 取消: ' >&2
     read -r _k || _k=0
     case "${_k:-1}" in
@@ -1186,11 +1229,12 @@ vps_ver() {  # 缓存里的版本，没有则失败。换过接入码的旧缓�
 }
 
 vps_text() {
+    if is_off; then printf '\033[90m-\033[0m'; return 0; fi
     read_latest
-    if ! _vv=$(vps_ver); then printf '\033[90m版本未知\033[0m'
+    if ! _vv=$(vps_ver); then printf '\033[90m未知\033[0m'
     elif [ "$L_YB" = - ]; then printf '%s' "$_vv"
-    elif rel_ge "$_vv" "$L_YB"; then printf '%s \033[32m已是最新\033[0m' "$_vv"
-    else printf '%s \033[33m有新版 %s，选 13 升级\033[0m' "$_vv" "$L_YB"; fi
+    elif rel_ge "$_vv" "$L_YB"; then printf '\033[32m%s\033[0m' "$_vv"
+    else printf '\033[33m%s 可升级\033[0m' "$_vv"; fi
 }
 
 vps_all() {  # 同时查询所有启用的节点
@@ -1214,7 +1258,6 @@ refresh_vps() {  # 后台刷新，10 分钟一次。只有第一次最多等 3 �
     done
 }
 
-vps_line() { printf '  %s. %s   ' "$POS" "$NODE" >&2; if is_off; then printf '已停用\n' >&2; else printf 'Tsubasa %b\n' "$(vps_text)" >&2; fi; }
 vps_missing() { vps_ver >/dev/null || quoted_name; }
 
 vps_hint() {
@@ -1257,7 +1300,7 @@ do_vps() {  # [upgrade [序号...|all]]，不带参数则显示版本并询问
             [ -f "$ETC/stopped" ] && { err "客户端已停止，先启动"; return 1; }
             info "正在查询各 VPS"
             refresh_latest; vps_all; date +%s >"$VPS_CACHE"
-            each_node vps_line; vps_hint
+            show_nodes; vps_hint
             [ "$_act" = ask ] || return 0
             printf '  输入要升级的序号（可多个，用空格隔开），all 为全部，回车返回: ' >&2
             read -r _vi || _vi=""
@@ -1311,7 +1354,7 @@ test_node() {
 do_status() {
     need_installed || return 1
     info "脚本 $SCRIPT_VER，yamabiko $(bin_version)（协议版本 $(bin_wire)），保存了 $(node_count) 个节点，启用 $(active_count) 个"
-    each_node node_line
+    show_nodes
     if [ -f "$ETC/stopped" ]; then warn "已手动停止"; else do_test; fi
     if grep -q "$CRON_TAG\$" "$CRON" 2>/dev/null; then ok "看门狗已开启"; else warn "看门狗未开启"; fi
     if oc_attached; then ok "已接入 OpenClash"; else info "未接入 OpenClash"; fi
@@ -1413,7 +1456,7 @@ menu_header() {
     show_versions
     if oc_attached; then _oc="已接入"; else _oc="未接入"; fi
     printf '  OpenClash %s\n\n' "$_oc" >&2
-    each_node node_line
+    show_nodes
     printf '\n' >&2
 }
 
@@ -1436,20 +1479,13 @@ menu() {
         use_node 1
         menu_header
         cat >&2 <<'EOF'
-   1 添加节点 / 更换接入码
-   2 修改名称
-   3 调整顺序
-   4 删除节点
-   5 限速、限流与传输方式
-   6 测试所有节点
-   7 OpenClash 接入
-   8 升级程序（脚本和 yamabiko）
-   9 重启 / 停止 / 启动
-  10 查看日志
-  11 卸载
-  12 启用 / 停用节点
-  13 查看 / 升级各 VPS 上的 Tsubasa
-   0 退出
+   1 添加节点 / 更换接入码          8 升级程序（脚本和 yamabiko）
+   2 修改名称                       9 重启 / 停止 / 启动
+   3 调整顺序                      10 查看日志
+   4 删除节点                      11 卸载
+   5 限速、限流与传输方式          12 启用 / 停用节点
+   6 测试所有节点                  13 查看 / 升级各 VPS 上的 Tsubasa
+   7 OpenClash 接入                 0 退出
 EOF
         printf '  请选择: ' >&2
         read -r _m || return 0

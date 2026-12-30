@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.14`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.17`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -345,7 +345,7 @@ v0.3.5 起不再固定 Tsubasa 版本，上游发新版后无需更新 musicbox�
 | 安装时固定版本 | 运行前设置环境变量 `MUSICBOX_TS_VERSION=312.25` |
 | 升级路由器 | `tsubasa-router update`，或 `tsubasa-router update 312.25` |
 
-- **不会自动升级。** 只在执行上面的命令时更新，避免两端版本错开后突然断线。
+- **不会自动升级。** 只在你执行上面的命令，或从路由器触发时更新，避免两端版本错开后突然断线。
 - **同一代互通，换代必须两端一起升级。** 版本号形如 `312.25`，310–319 属于同一代。同代内可以只升级一端。换代后新旧协议完全不能连接，脚本会读取程序自报的协议版本，发现变化时先说明后果再询问，默认不升级。
 - **换代时的顺序：** 先在 VPS 执行 `mb --tsubasa upgrade` 并确认，隧道随即断开；再在路由器执行 `tsubasa-router update`。如果 VPS 还没升级，路由器会拒绝单独换代。路由器断线期间需能经其他节点或直连访问 GitHub。
 - **失败自动回退。** 程序先下载并校验，再替换并重启；健康检查不通过时换回旧程序。原本已停止的服务升级后保持停止。
@@ -444,6 +444,15 @@ UDP 被限速时，隧道再优化也快不起来。可以让隧道套上 TCP �
 
 `transport=auto` 平时用 UDP，发现 TCP 伪装更快时自动切换，`transport=udp` 恢复默认。TCP 伪装需要原始套接字，所以这种节点的 yamabiko 以 root 运行，其他节点仍是 `nobody`。它会多占一些 VPS 的 CPU，UDP 正常时不需要开。两端都用 313.05 或更新版本效果更好。
 
+**从路由器查看和升级各 VPS 的 Tsubasa（v0.3.16 起）**
+
+1. 每台 VPS 先把 musicbox 更新到 0.3.16 或更新，再执行一次 `mb --tsubasa remote on`（或 `18 → 20`）。路由器用的客户端不叫 `router` 时，在后面写上名称。不需要更换接入码。
+2. 路由器上执行 `tsu`，菜单会显示每台 VPS 的 Tsubasa 版本。选 `13` 可升级一台或全部，也可以执行 `tsubasa-router vps upgrade all`。
+
+升级时节点会断开几秒。失败时 VPS 自动换回旧程序，路由器上会显示原因。新版更换协议时不会远程升级，仍需按 [版本与升级](#版本与升级) 的顺序手动操作。
+
+这个功能默认关闭。VPS 只在隧道地址上监听 TCP 19531，公网访问不到，也不用放行端口。请求要带由客户端密钥推导的令牌，只能查看版本和升级到最新版，不能指定版本或执行其他命令。拿到该接入码的人同样可以触发升级，所以只给自己的路由器开启。`mb --tsubasa remote off` 关闭，移除客户端后也会失效。
+
 **路由器上的命令**
 
 | 命令 | 功能 |
@@ -452,6 +461,8 @@ UDP 被限速时，隧道再优化也快不起来。可以让隧道套上 TCP �
 | `tsubasa-router order [新顺序]` | 调整节点顺序，如 `order 3 1 2` |
 | `tsubasa-router limit [序号\|all] [...]` | 限速与限流，见上文 |
 | `tsubasa-router self-update` | 更新脚本本身 |
+| `tsubasa-router vps [show]` | 查看各 VPS 上的 Tsubasa 版本 |
+| `tsubasa-router vps upgrade [序号...\|all]` | 让 VPS 升级到最新版 |
 | `tsubasa-router status` / `test` / `logs` | 查看状态、测试隧道、查看日志 |
 | `tsubasa-router openclash [策略组]` | 接入 OpenClash。不写策略组时加入所有手动选择（select）组 |
 | `tsubasa-router install` | 添加另一台 VPS，或更换现有节点的接入码 |
@@ -605,6 +616,7 @@ tc qdisc show
 | `mb --tsubasa upgrade [版本]` | 原地升级网关、转发与加固通道，默认最新版，失败自动回退 |
 | `mb --tsubasa limit [速度]` | 网关发往全部客户端的总下载限速（Mbit/s），`off` 取消 |
 | `mb --tsubasa transport [auto\|udp]` | 网关是否同时接受 TCP 伪装，见 [TCP 伪装](#openwrt-路由器接入-openclash) |
+| `mb --tsubasa remote [on [名称]\|off]` | 允许路由器经隧道查看版本，并让本机升级到最新版 |
 | `mb --tsubasa migrate` | 旧版 `/30` 单客户端网关迁移为多客户端 |
 | `mb --tsubasa clients` | 列出网关客户端 |
 | `mb --tsubasa router [名称]` | 生成 OpenWrt 路由器的安装命令与接入码 |
@@ -699,6 +711,23 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.17
+
+- 由脚本安装 Nginx 时去掉系统自带的默认页，不再占用 80 端口。机器上原有的 Nginx 不改动。以前装过的可手动去掉：`rm /etc/nginx/sites-enabled/default && systemctl restart nginx`（Debian / Ubuntu，确认没有自己的网站在用它）。
+- 修复：Reality 自有域名的伪装站目录权限不对，访问只返回 403，看不到网页。更新后打开一次 `mb` 会自动修正。
+
+### v0.3.16
+
+- 新增 `mb --tsubasa remote on`：允许路由器经隧道查看 VPS 的 Tsubasa 版本，并让 VPS 升级到最新版。默认关闭。
+- 路由器客户端：菜单和测试结果显示各 VPS 的 Tsubasa 版本，新增第 13 项，可一次升级全部 VPS。
+- 修复：2 分钟内多次重启网关（连续增删客户端、升级）时，systemd 拒绝启动，网关停止。
+- 运行 `bash tests/test_tsubasa_remote.sh` 可离线检查令牌、请求限制和批量升级。
+
+### v0.3.15
+
+- 更新 Sing-box 前先检查端口。旧脚本遗留的 Xray 占用端口时，经确认后停用并继续；更新失败会恢复旧服务。被其他程序占用时直接停止，不改动 Sing-box。
+- 新核心启动失败时，显示 Sing-box 的报错和没有监听的端口；启动等待时间由 5 秒延长到 15 秒。
 
 ### v0.3.14
 

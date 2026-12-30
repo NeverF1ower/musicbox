@@ -13,6 +13,7 @@ export SONGBOX_SOURCE_ONLY=1
 export SONGBOX_CFG_DIR="$TEST_ROOT/etc/vless-reality"
 export SONGBOX_SITE_ROOT="$TEST_ROOT/var/www/decoy"
 mkdir -p "$SONGBOX_CFG_DIR" "$SONGBOX_SITE_ROOT"
+export MUSICBOX_TEST_NGINX_ETC="$TEST_ROOT/etc/nginx"
 
 # shellcheck source=../musicbox.sh
 source "$ROOT_DIR/musicbox.sh"
@@ -96,5 +97,25 @@ if [[ -n "${SONGBOX_TEMPLATE_FIXTURE_DIR:-}" ]]; then
     done
     pass "all nine upstream archives pass the production install pipeline"
 fi
+
+# 目录权限与 Nginx 默认页（在子 shell 里替换命令）
+(
+    umask 077; rm -rf "$SONGBOX_SITE_ROOT"; _write_decoy_page
+    assert_eq "$(stat -c %a "$SONGBOX_SITE_ROOT")" 755 "decoy directory must be readable by nginx"
+    F="$MUSICBOX_TEST_NGINX_ETC"; have=false
+    check_cmd() { [[ "$1" != nginx ]] || [[ "$have" == true ]]; }
+    nginx() { :; }; svc() { echo "$*" >>"$TEST_ROOT/svc"; }
+    apt-get() { have=true; mkdir -p "$F/sites-enabled"; [[ -e "$F/sites-enabled/default" ]] || ln -s /etc/hostname "$F/sites-enabled/default"; }
+    apk() { have=true; mkdir -p "$F/http.d"; echo 'listen 80' >"$F/http.d/default.conf"; }
+    DISTRO=debian; install_nginx >/dev/null 2>&1
+    [[ ! -L "$F/sites-enabled/default" ]] && grep -qx 'restart nginx' "$TEST_ROOT/svc" || fail "default page kept on a fresh install"
+    ln -s /etc/hostname "$F/sites-enabled/default"; install_nginx >/dev/null 2>&1
+    [[ -L "$F/sites-enabled/default" ]] || fail "existing nginx was changed"
+    have=false; install_nginx >/dev/null 2>&1
+    [[ -L "$F/sites-enabled/default" ]] || fail "default page that predates the install was removed"
+    DISTRO=alpine; have=false; install_nginx >/dev/null 2>&1
+    ! grep -q '^listen' "$F/http.d/default.conf" && [[ -f "$F/http.d/default.conf.disabled" ]] || fail "alpine default page"
+) || exit 1
+pass "nginx installed by the script leaves port 80 free and the decoy site is readable"
 
 echo "all decoy template tests passed"

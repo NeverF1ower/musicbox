@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.14 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.17 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,19 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.17
+#    • 由脚本安装 Nginx 时去掉系统自带的默认页，不再占用 80 端口。机器上原有的 Nginx 不改动
+#    • 修复：Reality 自有域名的伪装站目录权限不对，访问只返回 403。更新后打开一次 mb 自动修正
+#
+#  v0.3.16
+#    • 新增 mb --tsubasa remote on：允许路由器经隧道查看本机的 Tsubasa 版本，并让本机升级到最新版
+#    • 路由器客户端：菜单显示各 VPS 的 Tsubasa 版本，新增第 13 项，可一次升级全部 VPS
+#    • 修复：2 分钟内多次重启网关（连续增删客户端、升级）时，systemd 拒绝启动，网关停止
+#
+#  v0.3.15
+#    • 更新 Sing-box 前检查端口占用；旧脚本遗留的 Xray 占用端口时，可确认后停用并继续，失败自动恢复
+#    • 新核心启动失败时显示 Sing-box 的真实报错和未监听的端口；等待时间由 5 秒延长到 15 秒
 #
 #  v0.3.14
 #    • 路由器客户端：菜单顶部分别显示脚本和 yamabiko 的版本，并提示是否有新版
@@ -135,7 +148,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.14"
+readonly VERSION="0.3.17"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router+ts-latest"
@@ -190,6 +203,7 @@ readonly SB_MIN_VERSION="1.11"
 # Sing-box 日志：默认 warn 走 journald / OpenRC 日志（自带轮转）；
 # 切到 debug 排障时才写独立文件，并由 _sb_log_cap 限制体积。
 readonly SB_LOG_LEVEL_FILE="$CFG/sb_log_level"
+readonly NGINX_ETC="${MUSICBOX_TEST_NGINX_ETC:-/etc/nginx}"
 readonly SB_DEBUG_LOG="/var/log/vless-singbox.log"
 readonly SB_DEBUG_LOG_MAX=52428800   # 50 MiB
 
@@ -1443,6 +1457,7 @@ db_migrate_legacy() {
     local sbn snn
     sbn=$(_db_q '(.singbox | keys | length)'); snn=$(_db_q '(.snell | keys | length)')
     _ok "数据库迁移完成: Sing-box 协议 ${sbn} 个 / Snell 协议 ${snn} 个 (备份: ${DB_FILE}.legacy.bak)"
+    _info "旧脚本的 Xray 服务如果仍在运行，会占用这些协议的端口。请到「内核版本管理」更新 Sing-box，脚本会检测并处理"
     local fixed
     fixed=$(_db_q '[(.singbox, .snell) | .[]? | .[]? | select(.stls_password != null) | .port] | join(", ")')
     [[ -n "$fixed" ]] && _warn "ShadowTLS 实例 (端口 ${fixed}) 的内部端口已自动派生，请在「查看协议配置」中确认无冲突"
@@ -3468,6 +3483,11 @@ _mb_owned_site() {
     esac
 }
 
+# 脚本全局 umask 是 077，目录会建成 700，Nginx 的工作进程读不到，伪装站就只返回 403
+_site_dir() {
+    mkdir -p "$SITE_ROOT" && chmod 755 "$SITE_ROOT" && chmod a+x "${SITE_ROOT%/*}"
+}
+
 _mb_apply_site() {
     local file="$1" incoming="${2:-}" saved="" rc=0
     _mb_owned_site "$file" || { _err "文件不属于 musicbox，已保留 $file"; return 1; }
@@ -3585,7 +3605,7 @@ _install_songbox_decoy_template() {
         return 1
     fi
 
-    mkdir -p "$SITE_ROOT"
+    _site_dir
     find "$SITE_ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
     install -m 644 "$html" "$SITE_ROOT/index.html" || {
         rm -rf "$tmp"; _err "模板写入失败"; return 1
@@ -3632,7 +3652,7 @@ _install_v2ray_agent_decoy_template() {
     rm -rf "$extract/__MACOSX" 2>/dev/null
     find "$extract" -name '.DS_Store' -type f -delete 2>/dev/null
 
-    mkdir -p "$SITE_ROOT"
+    _site_dir
     find "$SITE_ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
     cp -a "$extract/." "$SITE_ROOT/" || {
         rm -rf "$tmp"; _err "v2ray-agent 模板写入失败"; return 1; }
@@ -3696,7 +3716,7 @@ _choose_decoy_content() {
 
 # 静态页面：普通的"建设中"页面，避免默认 nginx 欢迎页那种特征
 _write_decoy_page() {
-    mkdir -p "$SITE_ROOT"
+    _site_dir
     [[ -f "$SITE_ROOT/index.html" ]] && return 0
     cat >"$SITE_ROOT/index.html" <<'EOFH'
 <!DOCTYPE html>
@@ -3784,6 +3804,7 @@ setup_decoy_site() {
     else
         [[ -f "$SITE_ROOT/index.html" ]] || _write_decoy_page
     fi
+    _site_dir
     conf_dir=$(_nginx_conf_dir); mkdir -p "$conf_dir"
     conf="${conf_dir}/${SITE_CONF_NAME}"
 
@@ -6389,7 +6410,7 @@ _xr_ng_manage() (
     if [[ "$op" == install && "$before" == "$after" && "${XR_NG_FORCE:-0}" != 1 ]]; then return 0; fi
     if [[ "$op" != probe && "$after" != "[]" ]]; then
         check_cmd python3 || _mb_pkg_install python3 || { _err "自动配置需要 Python 3"; return 1; }
-        check_cmd nginx || _mb_pkg_install nginx || { _err "请安装 Nginx"; return 1; }
+        install_nginx || { _err "请安装 Nginx"; return 1; }
     fi
     check_cmd nginx && check_cmd python3 || { _err "需要 nginx 和 python3"; return 1; }
     svc status nginx && live=1
@@ -10628,7 +10649,7 @@ cert_show_renew_task() {
     rc=$(_acme_conf_get "$dir" Le_ReloadCmd) || rc=""
     fc=$(_acme_conf_get "$dir" Le_RealFullChainPath) || fc=""
     if [[ -n "$rc" ]]; then
-        echo -e "  续期后动作 : ${G}已配置${NC} ${D}(会重启 ${SB_SVC})${NC}" >&2
+        echo -e "  续期后动作 : ${G}已配置${NC} ${D}(重启 Sing-box 和 Xray，重载 Nginx)${NC}" >&2
     else
         echo -e "  续期后动作 : ${R}未配置${NC} ${D}(续期成功但服务仍用旧证书)${NC}" >&2
     fi
@@ -12413,15 +12434,39 @@ _load_sub_info() {
     [[ -n "$sub_uuid" && -n "$sub_port" ]]
 }
 
+# 发行版的 Nginx 默认页会监听 80，脚本用不到。只处理本次安装新带来的默认页。
+_nginx_default_page() {
+    if [[ "$DISTRO" == alpine ]]; then echo "${NGINX_ETC}/http.d/default.conf"; else echo "${NGINX_ETC}/sites-enabled/default"; fi
+}
+
+_nginx_drop_default() {
+    local f; f=$(_nginx_default_page)
+    if [[ "$DISTRO" == alpine ]]; then
+        [[ -f "$f" ]] || return 0
+        # 留下空文件而不删除，apk 升级时就不会放回原文件
+        mv -f "$f" "$f.disabled" && printf '# musicbox: 默认页已停用，原文件为 default.conf.disabled\n' >"$f" || return 1
+    else
+        [[ -L "$f" ]] || return 0
+        rm -f "$f" || return 1
+    fi
+    # 重载时旧进程会多占一会儿 80，刚装好没有连接，直接重启
+    nginx -t >/dev/null 2>&1 && svc restart nginx >/dev/null 2>&1
+}
+
 install_nginx() {
+    local had_default=false f
     check_cmd nginx && return 0
+    f=$(_nginx_default_page); [[ ! -e "$f" && ! -L "$f" ]] || had_default=true
     _info "安装 Nginx..."
     case "$DISTRO" in
         alpine) apk add --no-cache nginx >/dev/null 2>&1 ;;
         centos) yum install -y nginx >/dev/null 2>&1 ;;
         *) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx >/dev/null 2>&1 ;;
     esac
-    check_cmd nginx && { _ok "Nginx 已安装"; return 0; }
+    if check_cmd nginx; then
+        [[ "$had_default" == true ]] || _nginx_drop_default || _warn "未能去掉 Nginx 默认页，它可能占用 80 端口"
+        _ok "Nginx 已安装"; return 0
+    fi
     _err "Nginx 安装失败"; return 1
 }
 
@@ -12501,6 +12546,7 @@ EOF
 <body style="font-family:Arial,sans-serif;padding:40px"><h1>Welcome</h1>
 <p>This site is under maintenance.</p></body></html>
 EOFH
+    chmod 644 /var/www/html/index.html
 
     local pending=""
     if [[ -n "$old" ]]; then
@@ -13513,8 +13559,8 @@ _atomic_install_file() {  # _atomic_install_file <source> <destination> <mode>
 }
 
 _singbox_runtime_healthy() {  # _singbox_runtime_healthy [config]
-    local config="${1:-$SB_CONFIG}" attempt port ports_ok
-    for attempt in 1 2 3 4 5; do
+    local config="${1:-$SB_CONFIG}" tries="${2:-5}" attempt port ports_ok
+    for (( attempt = 1; attempt <= tries; attempt++ )); do
         if svc status "$SB_SVC" >/dev/null 2>&1; then
             ports_ok=true
             while IFS= read -r port; do
@@ -13526,6 +13572,72 @@ _singbox_runtime_healthy() {  # _singbox_runtime_healthy [config]
         sleep 1
     done
     return 1
+}
+
+# 配置里的监听："端口 tcp|udp 监听地址"
+_sb_config_listens() {
+    jq -r '.inbounds[]? | select(.listen_port != null)
+        | (if (.type | IN("hysteria", "hysteria2", "tuic")) then ["udp"]
+           elif .type == "shadowsocks" then (if (.network // "") == "" then ["tcp", "udp"] else [.network] end)
+           else ["tcp"] end)[] as $net
+        | "\(.listen_port) \($net) \(.listen // "::")"' "$1" 2>/dev/null
+}
+
+# 进程所属的 systemd 服务名（不含 .service），查不到则为空
+_pid_service() {
+    sed -n 's#^.*/\([^/]*\)\.service$#\1#p' "/proc/$1/cgroup" 2>/dev/null | head -n 1
+}
+
+# 被其他程序占用的端口："端口 tcp|udp 程序 PID 服务"。Sing-box 自己不算
+_sb_port_conflicts() {  # <config>
+    local port net addr flag line laddr comm pid lines
+    command -v ss >/dev/null 2>&1 || return 0
+    while read -r port net addr; do
+        [[ "$net" == udp ]] && flag=-u || flag=-t
+        lines=$(ss -H -ln "$flag" -p "sport = :$port" 2>/dev/null)
+        # Sing-box 现在就能监听这个端口，说明没有冲突
+        [[ "$lines" != *'(("sing-box",'* ]] || continue
+        while IFS= read -r line; do
+            [[ "$line" =~ users:\(\(\"([^\"]+)\",pid=([0-9]+) ]] || continue
+            comm="${BASH_REMATCH[1]}"; pid="${BASH_REMATCH[2]}"
+            # 双方都绑定具体地址且不同，可以共存
+            laddr=$(awk '{print $4}' <<<"$line"); laddr="${laddr%:*}"; laddr="${laddr#[}"; laddr="${laddr%]}"; laddr="${laddr%%%*}"
+            [[ "$addr" != 0.0.0.0 || "$laddr" != *:* ]] || continue
+            case "$addr" in ::|0.0.0.0) ;; *) case "$laddr" in '*'|::|0.0.0.0|"$addr") ;; *) continue ;; esac ;; esac
+            echo "$port $net $comm $pid $(_pid_service "$pid")"
+        done <<<"$lines"
+    done < <(_sb_config_listens "$1") | sort -u -k1,4
+}
+
+# 新核心启动失败时，在回滚前把原因显示出来
+_sb_show_start_failure() {  # <config> <启动时间戳>
+    local log="" port net addr down="" flag
+    if [[ "$DISTRO" != alpine ]] && command -v journalctl >/dev/null 2>&1; then
+        log=$(journalctl -u "$SB_SVC" --since "@$2" --no-pager -o cat 2>/dev/null)
+    fi
+    [[ -n "$log" || ! -f "$SB_DEBUG_LOG" ]] || log=$(tail -n 40 "$SB_DEBUG_LOG" 2>/dev/null)
+    log=$(sed 's/\x1b\[[0-9;]*m//g' <<<"$log")
+    grep -qiE 'fatal|error|panic|denied|not found' <<<"$log" && log=$(grep -iE 'fatal|error|panic|denied|not found' <<<"$log")
+    if [[ -n "$log" ]]; then
+        _err "Sing-box 的报错："
+        tail -n 5 <<<"$log" | cut -c1-400 | sed 's/^/      /' >&2
+    fi
+    while read -r port net addr; do
+        [[ "$net" == udp ]] && flag=-u || flag=-t
+        [[ -n "$(ss -H -ln "$flag" "sport = :$port" 2>/dev/null)" ]] || down+=" $port/$net"
+    done < <(_sb_config_listens "$1")
+    [[ -z "$down" ]] || _err "没有监听的端口：$down"
+}
+
+# 旧脚本遗留的 Xray 服务：升级时停用，回滚时恢复
+SB_LEGACY_STOPPED=()
+_sb_restore_legacy() {
+    local s
+    for s in ${SB_LEGACY_STOPPED[@]+"${SB_LEGACY_STOPPED[@]}"}; do
+        svc enable "$s" >/dev/null 2>&1
+        svc start "$s" >/dev/null 2>&1 && _ok "已恢复旧服务 $s" || _err "旧服务 $s 未能启动，请检查"
+    done
+    SB_LEGACY_STOPPED=()
 }
 
 _rollback_singbox_upgrade() {  # <txn_dir> <had_bin> <had_config> <had_service> <was_running>
@@ -13557,11 +13669,15 @@ _rollback_singbox_upgrade() {  # <txn_dir> <had_bin> <had_config> <had_service> 
             _err "旧版 Sing-box 已恢复，但服务未能重新启动，请立即检查日志"
         fi
     fi
+    _sb_restore_legacy
 }
 
 upgrade_singbox_transactional() {  # upgrade_singbox_transactional [version]
     local requested="${1:-}" target current txn candidate candidate_config=""
     local had_bin=false had_config=false had_service=false was_running=false service_file
+    local busy="" port net comm pid unit other=false started
+    local -a legacy=()
+    SB_LEGACY_STOPPED=()
     target=$(_resolve_singbox_version "$requested") || return 1
     current=$(_sb_version)
     if [[ -n "$current" && "$current" == "$target" ]]; then
@@ -13592,6 +13708,28 @@ upgrade_singbox_transactional() {  # upgrade_singbox_transactional [version]
         fi
     fi
 
+    # 停服务之前先查端口，避免白白中断一次
+    [[ -z "$candidate_config" ]] || busy=$(_sb_port_conflicts "$candidate_config")
+    if [[ -n "$busy" ]]; then
+        _err "以下端口被其他程序占用，新核心无法启动："
+        while read -r port net comm pid unit; do
+            echo "      $port/$net  $comm（PID $pid${unit:+，服务 $unit}）" >&2
+            if [[ "$comm" == xray && -n "$unit" && "$unit" != "$XR_SVC" ]]; then
+                [[ " ${legacy[*]-} " == *" $unit "* ]] || legacy+=("$unit")
+            else
+                other=true
+            fi
+        done <<<"$busy"
+        if [[ "$other" == true ]]; then
+            rm -rf "$txn"
+            _err "请先停用占用端口的程序，或修改对应协议的端口。Sing-box 未改动"
+            return 1
+        fi
+        _info "这是旧脚本留下的 Xray。它的协议已迁移到 Sing-box，两者不能同时监听同一端口"
+        _warn "停用后，旧 Xray 上没有迁移过来的协议也会停止。升级失败会自动恢复"
+        _ask_yes "停用旧服务 ${legacy[*]} 并继续更新?" || { rm -rf "$txn"; _info "已取消，未做任何改动"; return 1; }
+    fi
+
     if [[ -e "$SB_BIN" ]]; then cp -a "$SB_BIN" "$txn/old-bin" || { rm -rf "$txn"; return 1; }; had_bin=true; fi
     if [[ -e "$SB_CONFIG" ]]; then cp -a "$SB_CONFIG" "$txn/old-config" || { rm -rf "$txn"; return 1; }; had_config=true; fi
     service_file=$(_singbox_service_file)
@@ -13602,6 +13740,16 @@ upgrade_singbox_transactional() {  # upgrade_singbox_transactional [version]
         _err "无法停止当前 Sing-box 服务，未执行升级"
         return 1
     fi
+    for unit in ${legacy[@]+"${legacy[@]}"}; do
+        SB_LEGACY_STOPPED+=("$unit")
+        if ! svc stop "$unit" >/dev/null 2>&1; then
+            _err "无法停止旧服务 $unit，正在回滚"
+            _rollback_singbox_upgrade "$txn" "$had_bin" "$had_config" "$had_service" "$was_running"
+            rm -rf "$txn"
+            return 1
+        fi
+        svc disable "$unit" >/dev/null 2>&1
+    done
 
     if ! _atomic_install_file "$candidate" "$SB_BIN" 755 ||
        { [[ -n "$candidate_config" ]] && ! _atomic_install_file "$candidate_config" "$SB_CONFIG" 600; }; then
@@ -13625,14 +13773,18 @@ upgrade_singbox_transactional() {  # upgrade_singbox_transactional [version]
     fi
 
     if [[ "$was_running" == "true" ]]; then
-        if ! svc start "$SB_SVC" >/dev/null 2>&1 || ! _singbox_runtime_healthy "$SB_CONFIG"; then
+        started=$(date +%s)
+        if ! svc start "$SB_SVC" >/dev/null 2>&1 || ! _singbox_runtime_healthy "$SB_CONFIG" 15; then
             _err "新核心启动或端口验证失败，正在回滚"
+            _sb_show_start_failure "$SB_CONFIG" "$started"
             _rollback_singbox_upgrade "$txn" "$had_bin" "$had_config" "$had_service" "$was_running"
             rm -rf "$txn"
             return 1
         fi
     fi
     rm -rf "$txn"
+    [[ ${#SB_LEGACY_STOPPED[@]} -eq 0 ]] || _ok "旧服务 ${SB_LEGACY_STOPPED[*]} 已停用，不再开机启动"
+    SB_LEGACY_STOPPED=()
     _ok "Sing-box 已安全更新到 v${target}"
     return 0
 }
@@ -15448,8 +15600,12 @@ _ts_healthy() {
     fi
 }
 
+# 清掉 systemd 的启动计数。否则 2 分钟内第 4 次重启（如连续添加客户端再升级）会被拒绝，服务停着起不来
+_ts_reset_limit() { [[ "$DISTRO" == alpine ]] || systemctl reset-failed "$1" >/dev/null 2>&1 || :; }
+
 _ts_start() {
     local attempt
+    _ts_reset_limit "$TS_SVC"
     svc "$1" "$TS_SVC" || return 1
     for attempt in {1..12}; do
         sleep 1
@@ -15599,6 +15755,7 @@ _ts_remove_files() {
         done < <(_ts_peer_names "$TS_PEERS")
     fi
     _ts_unpublish || return 1
+    _ts_ctl_remove
     [[ ! -d "$TS_HOME/clients" || -L "$TS_HOME/clients" ]] || rm -rf -- "$TS_HOME/clients" || return 1
     rm -f "$TS_CONF" "$TS_PEERS" "$TS_HOME"/{tsubasa-tun,tsubasa-server,tsubasa-tun.prev,tsubasa-server.prev,yamabiko.toml,client.txt,service.log} || return 1
     rm -f "$TS_HOME"/{yamabiko.txt,yamabiko-socks.toml,yamabiko-nodes.toml,clash.port,clash.port.new,.peers.bak} || return 1
@@ -15867,6 +16024,11 @@ _ts_client_remove() (
     _ts_start restart || { _err "网关重启失败，已恢复该客户端"; return 1; }
     ok=true; rm -f "$TS_HOME/.peers.bak"
     [[ ! -d "$cdir" || -L "$cdir" ]] || rm -rf -- "$cdir"
+    # 从远程升级名单里去掉，避免以后重建同名客户端时自动获得权限
+    if [[ -f "$TS_CTL_ALLOW" ]] && grep -Fxq "$name" "$TS_CTL_ALLOW"; then
+        sed -i "/^$name\$/d" "$TS_CTL_ALLOW"
+        [[ -s "$TS_CTL_ALLOW" ]] || _ts_ctl_remove
+    fi
     _ok "已移除客户端 $name"
 )
 
@@ -15936,6 +16098,261 @@ _ts_router() {  # [客户端名]
     printf '\n  curl -fsSL -o /tmp/tsubasa-openwrt.sh %s && sh /tmp/tsubasa-openwrt.sh install\n\n' "$TS_ROUTER_URL" >&2
     _info "2. 按提示粘贴接入码（含密钥，请私下保存，一个接入码只给一台路由器用）。路由器上已有其他 VPS 的节点时会问你添加还是替换："
     printf '\n  %s\n\n' "$code" >&2
+    if ! grep -Fxq "$name" "$TS_CTL_ALLOW" 2>/dev/null; then
+        ! _ask_yes "允许这台路由器查看本机的 Tsubasa 版本，并让本机升级到最新版?" || _ts_remote on "$name"
+    fi
+}
+
+#───────────────────────────────────────────────────────────────────────────────
+# 远程查看版本与升级：让指定客户端（路由器）经隧道查看本机的 Tsubasa 版本，或让本机升级到最新版。
+#   · 只监听隧道地址 <网段>.1:19531，不对公网开放
+#   · 经 SOCKS5 进来的连接来源都是本机，不能按地址认人，因此用客户端密钥推导的令牌验证。
+#     令牌每次由 peers.toml 现算，移除客户端后立即失效
+#   · 只认两个固定请求，不接受版本号、命令或其他参数。协议换代时不会自动升级
+#───────────────────────────────────────────────────────────────────────────────
+readonly TS_CTL_PORT=19531
+readonly TS_CTL_SVC="musicbox-tsctl"
+readonly TS_CTL_BIN="$TS_HOME/remote.sh"
+readonly TS_CTL_ALLOW="$TS_HOME/remote.allow"
+
+_ts_ctl_unit() {  # [后缀]
+    if [[ "$DISTRO" == alpine ]]; then printf '%s/%s\n' "${MUSICBOX_TEST_INIT_DIR:-/etc/init.d}" "$TS_CTL_SVC"
+    else printf '%s/%s%s\n' "$SYSTEMD_DIR" "$TS_CTL_SVC" "$1"; fi
+}
+
+_ts_ctl_script() {
+    printf '#!/bin/bash\n%s\nH=%q\nSCRIPT=%q\nSVC=%q\n' "$TS_MARK" "$TS_HOME" "$SYSTEM_SCRIPT" "$TS_CTL_SVC"
+    cat <<'EOF'
+# 标准输入输出就是一个连接。"run" 参数为实际执行升级。
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+STATE="$H/remote.state"; LOCK="$H/remote.lock"; LOG="$H/remote.log"
+
+save() { printf '%s %s %s\n' "$(date +%s)" "$1" "$2" >"$STATE.new" && mv -f "$STATE.new" "$STATE"; }
+version() { local v; v=$("$H/tsubasa-tun" -version 2>/dev/null); v=${v#* }; printf '%s\n' "${v%% *}"; }
+busy() { ! ( flock -n 9 ) 9>"$LOCK"; }
+
+run_upgrade() {
+    local before after rc note
+    exec 9>"$LOCK"; flock -n 9 || return 0
+    save upgrading ""
+    before=$(version)
+    # 关闭 9 号描述符，避免升级时重启的服务一直占着锁
+    bash "$SCRIPT" --tsubasa upgrade </dev/null >"$LOG" 2>&1 9>&-; rc=$?
+    after=$(version)
+    note=$(sed 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -E '^ *(✗|!) ' | tail -n 1 | sed 's/^ *[^ ]* *//' | tr -d '\000-\037')
+    if [[ $rc != 0 ]]; then save failed "${note:-升级命令返回错误}"
+    elif [[ "$before" != "$after" ]]; then save ok "$before"
+    elif [[ -n "$note" ]]; then save failed "$note"
+    else save latest ""; fi
+}
+
+reply() { printf 'HTTP/1.0 %s\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n%s\n' "$1" "$2"; exit 0; }
+
+allowed() {  # 令牌
+    local n pw t
+    while IFS= read -r n; do
+        [[ "$n" =~ ^[a-z0-9][a-z0-9-]{0,15}$ ]] || continue
+        pw=$(awk -v want="[$n]" '/^\[/ { on = ($0 == want); next }
+            on && /^password = "[0-9a-f]+"$/ { gsub(/^password = "|"$/, ""); print; exit }' "$H/peers.toml")
+        [[ ${#pw} == 64 ]] || continue
+        t=$(printf 'musicbox-tsctl:%s' "$pw" | sha256sum)
+        [[ "${t%% *}" == "$1" ]] && return 0
+    done <"$H/remote.allow"
+    return 1
+}
+
+status() {
+    local at="" st="" note="" mb
+    [[ ! -f "$STATE" ]] || read -r at st note <"$STATE"
+    [[ "$at" =~ ^[0-9]+$ ]] || at=0
+    if [[ "$st" == upgrading ]] && ! busy && (( $(date +%s) - at > 30 )); then st=failed; note="升级中断，请登录 VPS 查看"; fi
+    mb=$(sed -n 's/^readonly VERSION="\([0-9.]*\)"$/\1/p' "$SCRIPT" 2>/dev/null | head -n 1)
+    printf 'tsubasa=%s\nmusicbox=%s\nstate=%s\nnote=%s' "$(version)" "$mb" "${st:-idle}" "$note"
+}
+
+if [[ "${1:-}" == run ]]; then run_upgrade; exit 0; fi
+
+token=""; req=""
+IFS= read -r -t 5 -n 100 req || exit 0
+req=${req%$'\r'}
+for (( i = 0; i < 20 && SECONDS < 10; i++ )); do
+    line=""
+    IFS= read -r -t 5 -n 300 line || exit 0
+    line=${line%$'\r'}
+    [[ -n "$line" ]] || break
+    [[ "${line,,}" == "x-musicbox-token: "* ]] && token=${line#*: }
+done
+[[ "$token" =~ ^[0-9a-f]{64}$ ]] && allowed "$token" || reply "403 Forbidden" "denied"
+case "$req" in
+    "GET /status HTTP/"*) reply "200 OK" "$(status)" ;;
+    "POST /upgrade HTTP/"*)
+        if ! busy; then
+            save upgrading ""
+            if [[ -d /run/systemd/system ]]; then
+                systemctl start --no-block "$SVC-upgrade.service" >/dev/null 2>&1 || {
+                    save failed "无法启动升级任务"; reply "500 Error" "$(status)"; }
+            else
+                setsid bash "$0" run </dev/null >/dev/null 2>&1 &
+            fi
+        fi
+        reply "202 Accepted" "$(status)" ;;
+    *) reply "404 Not Found" "unknown" ;;
+esac
+EOF
+}
+
+_ts_ctl_units() {  # 目录 监听地址
+    local dir="$1" ip="$2"
+    if [[ "$DISTRO" == alpine ]]; then
+        cat >"$dir/unit" <<EOF
+#!/sbin/openrc-run
+$TS_MARK
+name="Musicbox Tsubasa remote"
+command="$(command -v socat)"
+command_args="TCP4-LISTEN:$TS_CTL_PORT,bind=$ip,ip-freebind,reuseaddr,fork,max-children=8 EXEC:'/bin/bash $TS_CTL_BIN'"
+command_background="yes"
+pidfile="/run/$TS_CTL_SVC.pid"
+depend() {
+    need net localmount
+}
+EOF
+        return
+    fi
+    cat >"$dir/unit.socket" <<EOF
+$TS_MARK
+[Unit]
+Description=Musicbox Tsubasa remote (tunnel only)
+
+[Socket]
+ListenStream=$ip:$TS_CTL_PORT
+FreeBind=yes
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target
+EOF
+    cat >"$dir/unit@.service" <<EOF
+$TS_MARK
+[Unit]
+Description=Musicbox Tsubasa remote request
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/bin/bash $TS_CTL_BIN
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=20
+UMask=0077
+NoNewPrivileges=yes
+EOF
+    cat >"$dir/unit-upgrade.service" <<EOF
+$TS_MARK
+[Unit]
+Description=Musicbox Tsubasa remote upgrade
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $TS_CTL_BIN run
+TimeoutStartSec=900
+EOF
+}
+
+_ts_ctl_on() { [[ -f "$TS_CTL_BIN" && -s "$TS_CTL_ALLOW" ]]; }
+
+_ts_ctl_token() {  # 客户端名
+    local key t
+    key=$(_ts_peer_get "$TS_PEERS" "$1" password)
+    [[ ${#key} == 64 ]] || return 1
+    t=$(printf 'musicbox-tsctl:%s' "$key" | sha256sum) && printf '%s\n' "${t%% *}"
+}
+
+_ts_ctl_probe() {  # 客户端名 地址
+    local token
+    token=$(_ts_ctl_token "$1") || return 1
+    printf 'X-Musicbox-Token: %s\n' "$token" |
+        curl -q -s -m 8 --noproxy '*' -H @- "http://$2:$TS_CTL_PORT/status" 2>/dev/null | grep -q '^tsubasa=[0-9]'
+}
+
+_ts_ctl_remove() {
+    local s unit
+    if [[ "$DISTRO" == alpine ]]; then
+        unit=$(_ts_ctl_unit)
+        if [[ -f "$unit" ]] && grep -Fxq "$TS_MARK" "$unit"; then
+            svc stop "$TS_CTL_SVC" >/dev/null 2>&1; svc disable "$TS_CTL_SVC" >/dev/null 2>&1
+            rm -f "$unit"
+        fi
+    else
+        unit=$(_ts_ctl_unit .socket)
+        if [[ -f "$unit" ]] && grep -Fxq "$TS_MARK" "$unit"; then
+            systemctl disable --now "$TS_CTL_SVC.socket" >/dev/null 2>&1
+            for s in .socket @.service -upgrade.service; do rm -f "$(_ts_ctl_unit "$s")"; done
+            systemctl daemon-reload >/dev/null 2>&1
+        fi
+    fi
+    rm -f "$TS_CTL_BIN" "$TS_CTL_ALLOW" "$TS_HOME"/remote.{state,lock,log}
+}
+
+_ts_ctl_install() (  # 客户端名...
+    local net ip dir s
+    net=$(_ts_gateway_net); ip="${net% *}.1"
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.1$ ]] || { _err "无法识别网关网段"; return 1; }
+    [[ -f "$SYSTEM_SCRIPT" ]] || { _err "找不到 $SYSTEM_SCRIPT，请先运行一次 mb"; return 1; }
+    check_cmd flock || _mb_pkg_install util-linux || return 1
+    if [[ "$DISTRO" == alpine ]]; then check_cmd socat || _mb_pkg_install socat || { _err "安装 socat 失败"; return 1; }; fi
+    if ! _ts_ctl_on && ss -H -ltn "sport = :$TS_CTL_PORT" 2>/dev/null | grep -q .; then
+        _err "TCP $TS_CTL_PORT 已被其他程序占用"; return 1
+    fi
+    dir=$(mktemp -d "$TS_HOME/.remote.XXXXXX") || return 1
+    trap 'rm -rf -- "$dir"' EXIT
+    _ts_ctl_script >"$dir/remote.sh" && printf '%s\n' "$@" >"$dir/allow" && _ts_ctl_units "$dir" "$ip" &&
+        bash -n "$dir/remote.sh" &&
+        _atomic_install_file "$dir/remote.sh" "$TS_CTL_BIN" 700 && _atomic_install_file "$dir/allow" "$TS_CTL_ALLOW" 600 || return 1
+    if [[ "$DISTRO" == alpine ]]; then
+        _atomic_install_file "$dir/unit" "$(_ts_ctl_unit)" 755 && svc restart "$TS_CTL_SVC" >/dev/null 2>&1 && svc enable "$TS_CTL_SVC"
+    else
+        for s in .socket @.service -upgrade.service; do
+            _atomic_install_file "$dir/unit$s" "$(_ts_ctl_unit "$s")" 644 || return 1
+        done
+        systemctl daemon-reload && systemctl enable "$TS_CTL_SVC.socket" >/dev/null 2>&1 &&
+            systemctl restart "$TS_CTL_SVC.socket" >/dev/null 2>&1
+    fi || { _err "启动远程升级服务失败"; return 1; }
+    for s in 1 2 3 4 5; do _ts_ctl_probe "$1" "$ip" && return 0; sleep 1; done
+    _err "远程升级服务没有响应"; return 1
+)
+
+_ts_remote() {  # [on [客户端名] | off | status]
+    local name="${2:-}" n
+    local -a names=()
+    case "${1:-status}" in
+        status)
+            if _ts_ctl_on; then _ok "已允许远程查看版本和升级，客户端：$(tr '\n' ' ' <"$TS_CTL_ALLOW")"
+            else _info "未开启远程查看版本和升级。开启：mb --tsubasa remote on"; fi
+            return 0 ;;
+        off)
+            _ts_ctl_remove; _ok "已关闭远程查看版本和升级"; return 0 ;;
+        on) ;;
+        *) _err "用法: mb --tsubasa remote [on [客户端名] | off | status]"; return 1 ;;
+    esac
+    _ts_need_peers || return 1
+    if [[ -z "$name" ]]; then
+        if [[ -n "$(_ts_peer_get "$TS_PEERS" router ip)" ]]; then name=router
+        else
+            _ts_client_list
+            read -rp "  路由器用的是哪个客户端（填名称）: " name || return 1
+        fi
+    fi
+    _ts_valid_name "$name" && [[ -n "$(_ts_peer_get "$TS_PEERS" "$name" ip)" ]] || { _err "没有名为 $name 的客户端"; return 1; }
+    names=("$name")
+    if [[ -f "$TS_CTL_ALLOW" ]]; then
+        while IFS= read -r n; do [[ -z "$n" || "$n" == "$name" ]] || names+=("$n"); done <"$TS_CTL_ALLOW"
+    fi
+    if ! _ts_ctl_install "${names[@]}"; then _ts_ctl_remove; _err "已撤销，网关不受影响"; return 1; fi
+    _ok "已允许客户端 $name 经隧道查看版本，并让本机的 Tsubasa 升级到最新版"
+    _info "路由器上执行 tsu，选 13。关闭：mb --tsubasa remote off"
 }
 
 _ts_clients_menu() {
@@ -15995,6 +16412,7 @@ _ts_action() {
         router) _ts_router "${2:-router}" ;;
         limit) _ts_limit "${2:-}" ;;
         transport) _ts_transport "${2:-}" ;;
+        remote) _ts_remote "${2:-status}" "${3:-}" ;;
         client-add) _ts_client_add "${2:-}" ;;
         client-del) _ts_client_remove "${2:-}" ;;
         client)
@@ -16042,6 +16460,7 @@ tsubasa_menu() {
         _item 17 "网关客户端管理（添加 / 移除 / 单独发布）"
         _item 18 "网关总限速（减轻 CPU 负载）"
         _item 19 "传输方式（运营商限制 UDP 时启用 TCP 伪装）"
+        _item 20 "允许路由器远程查看版本和升级"
         _item 0 "返回"
         read -rp "  请选择: " choice || return 0
         case "$choice" in
@@ -16055,6 +16474,11 @@ tsubasa_menu() {
                 elif _ts_need_peers; then _ts_clients_menu
                 else _pause; fi
                 continue ;;
+            20)
+                if ! _ts_owned; then _err "尚未安装 Tsubasa"
+                elif _ts_ctl_on; then _ts_remote status; ! _ask_yes "关闭?" || _ts_remote off
+                else _ts_remote on; fi
+                _pause; continue ;;
             0) return 0 ;; *) _err "无效选择"; continue ;;
         esac
         _ts_action "$action" || _warn "未完成操作，可查看日志进一步确认"
@@ -16139,6 +16563,7 @@ _tsl_healthy() {  # 服务名 网卡 [首端口]
 
 _tsl_start() {  # start|restart 服务名 网卡 [首端口]
     local attempt
+    _ts_reset_limit "$2"
     svc "$1" "$2" || return 1
     for attempt in {1..12}; do
         sleep 1
@@ -18738,6 +19163,7 @@ main_menu() {
     init_db
     db_migrate_legacy
     cert_selfheal
+    [[ ! -d "$SITE_ROOT" || -L "$SITE_ROOT" ]] || _site_dir    # 修正旧版本建的 700 目录
     ensure_subscription_files
     _auto_sync_system_script
 
@@ -18906,7 +19332,8 @@ case "${1:-}" in
             check|status|sub-off|migrate|clients) _ts_action "$2" ;;
             upgrade|export|publish|unpublish|client|client-add|client-del|router|limit|transport) _ts_action "$2" "${3:-}" ;;
             sub) _ts_action sub "${3:-}" ;;
-            *) _err "用法: $0 --tsubasa [check|status|upgrade [版本]|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|limit [速度|off]|transport [auto|udp]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
+            remote) _ts_action remote "${3:-status}" "${4:-}" ;;
+            *) _err "用法: $0 --tsubasa [check|status|upgrade [版本]|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|limit [速度|off]|transport [auto|udp]|remote [on [名称]|off]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
         esac
         exit $? ;;
     --tslink)
@@ -18973,6 +19400,7 @@ case "${1:-}" in
   --tsubasa upgrade [版本]  原地升级 Tsubasa 与加固通道，默认最新版，失败自动回退。协议换代时先提示
   --tsubasa limit [速度]    网关发往所有客户端的总下载限速（Mbit/s，off 取消）
   --tsubasa transport [方式] auto 同时接受 UDP 和 TCP 伪装，udp 仅 UDP
+  --tsubasa remote [on [名称]|off]  允许路由器经隧道查看版本，并让本机升级到最新版
   --tsubasa migrate         旧版单客户端网关迁移为多客户端（原客户端配置不变）
   --tsubasa clients         列出网关客户端
   --tsubasa client-add 名称 / client-del 名称

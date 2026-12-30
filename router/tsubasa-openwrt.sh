@@ -17,7 +17,7 @@
 #    不在公网线路上丢包，因此不会增加重传。上传限速用 yamabiko 自己的 max-rate
 #═══════════════════════════════════════════════════════════════════════════════
 
-SCRIPT_VER="0.3.14"
+SCRIPT_VER="0.3.17"
 END_MARK="# END tsubasa-openwrt.sh"      # 最后一行，用来确认下载完整
 SCRIPT_URL="https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh"
 
@@ -43,6 +43,8 @@ MENU_LINK="$R/usr/bin/tsu"      # 菜单快捷命令
 ORDER="$ETC/order"
 NFT_TABLE="tsubasa_router"
 VER_CACHE="$R/tmp/$NAME.latest"    # 时间 最新脚本 最新 yamabiko
+VPS_CACHE="$R/tmp/$NAME.vps"          # 各 VPS 的 Tsubasa 版本，每个节点一个文件
+VPS_PORT=19531                       # VPS 上 mb --tsubasa remote 的端口，只在隧道内监听
 CRON="$R/etc/crontabs/root"
 CRON_TAG="#$NAME-watchdog"
 OC_INIT="$R/etc/init.d/openclash"
@@ -153,6 +155,7 @@ node_state() {
 node_line() {
     printf '  %s. %s   %b\n' "$POS" "$NODE" "$(node_state)" >&2
     printf '     127.0.0.1:%s → %s   %s\n' "$(socks_port)" "$(conf_server)" "$(limit_text)" >&2
+    is_off || printf '     VPS 上的 Tsubasa %b\n' "$(vps_text)" >&2
 }
 
 node_at() {  # 显示序号 -> 编号
@@ -1147,17 +1150,154 @@ do_uninstall() {
     cron_set off
     each_node clear_state
     ! has nft || nft delete table inet "$NFT_TABLE" 2>/dev/null
-    unlink_menu; rm -rf "$LIB" "$ETC"; rm -f "$LINK" "$VER_CACHE"
+    unlink_menu; rm -rf "$LIB" "$ETC"; rm -f "$LINK" "$VER_CACHE" "$VPS_CACHE" "$VPS_CACHE".*
     ok "已卸载。VPS 上对应的客户端可用 mb --tsubasa client-del <名称> 移除"
     [ "$_oc" = no ] || oc_restart
 }
 
-do_test() { need_installed && each_active test_node; }
+#── VPS 上的 Tsubasa：查看版本、远程升级 ─────────────────────────────────────
+# 请求经本节点的隧道发到 VPS 的隧道地址。令牌由接入码里的密钥推导，不发送密钥本身。
+# VPS 上要先执行 mb --tsubasa remote on。
+vps_call() {  # GET|POST 路径 -> V_HTTP V_VER V_STATE V_NOTE
+    V_HTTP=000; V_VER=; V_STATE=; V_NOTE=
+    _vk=$(sed -n 's/^password = "\([0-9a-f]\{64\}\)"$/\1/p' "$CONF")
+    _vg=$(sed -n 's/^tun-addr = "\([0-9]*\.[0-9]*\.[0-9]*\)\.[0-9]*\/[0-9]*"$/\1.1/p' "$CONF")
+    [ -n "$_vk" ] && [ -n "$_vg" ] || return 1
+    _vt=$(printf 'musicbox-tsctl:%s' "$_vk" | sha256sum); _vt=${_vt%% *}
+    # 去掉控制字符，避免对端的内容影响终端
+    _vb=$(printf 'X-Musicbox-Token: %s\n' "$_vt" |
+        curl -q -s -m 8 --noproxy '' --socks5-hostname "127.0.0.1:$(socks_port)" -X "$1" -H @- -w '\nhttp=%{http_code}\n' "http://$_vg:$VPS_PORT$2" 2>/dev/null |
+        tr -d '\000-\011\013-\037\177' | head -c 2000)
+    V_HTTP=$(printf '%s\n' "$_vb" | sed -n 's/^http=\([0-9]*\)$/\1/p' | tail -n 1); V_HTTP=${V_HTTP:-000}
+    V_VER=$(printf '%s\n' "$_vb" | sed -n 's/^tsubasa=\([0-9.]*\)$/\1/p' | head -n 1); is_rel "$V_VER" || V_VER=
+    V_STATE=$(printf '%s\n' "$_vb" | sed -n 's/^state=\([a-z]*\)$/\1/p' | head -n 1)
+    V_NOTE=$(printf '%s\n' "$_vb" | sed -n 's/^note=\(.*\)$/\1/p' | head -n 1)
+    [ -n "$V_VER" ]
+}
+
+vps_query() {  # 查询并记入缓存：服务器 版本（查不到为 -）
+    vps_call GET /status
+    printf '%s %s\n' "$(conf_server)" "${V_VER:--}" >"$VPS_CACHE.$N.new" && mv -f "$VPS_CACHE.$N.new" "$VPS_CACHE.$N"
+    [ -n "$V_VER" ]
+}
+
+vps_ver() {  # 缓存里的版本，没有则失败。换过接入码的旧缓存不算
+    [ -f "$VPS_CACHE.$N" ] && read -r _cs2 _cv <"$VPS_CACHE.$N" && [ "$_cs2" = "$(conf_server)" ] && is_rel "$_cv" && printf '%s\n' "$_cv"
+}
+
+vps_text() {
+    read_latest
+    if ! _vv=$(vps_ver); then printf '\033[90m版本未知\033[0m'
+    elif [ "$L_YB" = - ]; then printf '%s' "$_vv"
+    elif rel_ge "$_vv" "$L_YB"; then printf '%s \033[32m已是最新\033[0m' "$_vv"
+    else printf '%s \033[33m有新版 %s，选 13 升级\033[0m' "$_vv" "$L_YB"; fi
+}
+
+vps_all() {  # 同时查询所有启用的节点
+    for _q in $(active_nodes); do ( use_node "$_q"; vps_query ) >/dev/null 2>&1 </dev/null & done
+    wait
+}
+
+refresh_vps() {  # 后台刷新，10 分钟一次。只有第一次最多等 3 秒
+    has curl || return 0
+    _qt=0; [ ! -f "$VPS_CACHE" ] || read -r _qt <"$VPS_CACHE"
+    case "$_qt" in ''|*[!0-9]*) _qt=0 ;; esac
+    _qa=$(($(date +%s) - _qt))
+    [ "$_qa" -lt 0 ] || [ "$_qa" -ge 600 ] || return 0
+    date +%s >"$VPS_CACHE"
+    ( vps_all ) >/dev/null 2>&1 </dev/null &
+    [ "$_qt" = 0 ] || return 0
+    for _i in 1 2 3; do
+        sleep 1
+        for _q in $(active_nodes); do [ -f "$VPS_CACHE.$_q" ] || continue 2; done
+        return 0
+    done
+}
+
+vps_line() { printf '  %s. %s   ' "$POS" "$NODE" >&2; if is_off; then printf '已停用\n' >&2; else printf 'Tsubasa %b\n' "$(vps_text)" >&2; fi; }
+vps_missing() { vps_ver >/dev/null || quoted_name; }
+
+vps_hint() {
+    _vm=$(each_active vps_missing)
+    [ -z "$_vm" ] || info "$_vm查不到版本。请在对应的 VPS 上把 musicbox 更新到 0.3.16 或更新，再执行一次 mb --tsubasa remote on"
+}
+
+vps_trigger() {
+    vps_call POST /upgrade
+    case "$V_HTTP" in
+        202) info "「$NODE」开始升级（当前 ${V_VER:-未知}）"; return 0 ;;
+        403) err "「$NODE」VPS 没有允许这台路由器。在 VPS 上执行 mb --tsubasa clients 查看客户端名，再执行 mb --tsubasa remote on <客户端名>" ;;
+        000) err "「$NODE」没有响应，可能是隧道不通，或 VPS 上没有执行 mb --tsubasa remote on" ;;
+        *) err "「$NODE」无法开始升级${V_NOTE:+：$V_NOTE}" ;;
+    esac
+    return 1
+}
+
+vps_wait() {  # 截止时间。升级时隧道会断开几秒，查不到就继续等
+    while :; do
+        if vps_call GET /status; then
+            case "$V_STATE" in
+                ok) vps_query; ok "「$NODE」${V_NOTE:+$V_NOTE → }$V_VER"; return 0 ;;
+                latest) vps_query; ok "「$NODE」已是最新（$V_VER）"; return 0 ;;
+                failed) vps_query; err "「$NODE」升级失败，仍为 $V_VER${V_NOTE:+：$V_NOTE}"; return 1 ;;
+            esac
+        fi
+        [ "$(date +%s)" -lt "$1" ] || break
+        sleep 3
+    done
+    err "「$NODE」等待超时，请稍后再查看版本，或登录 VPS 执行 mb --tsubasa status"
+    return 1
+}
+
+do_vps() {  # [upgrade [序号...|all]]，不带参数则显示版本并询问
+    need_installed && need_curl || return 1
+    _act="${1:-ask}"; [ $# = 0 ] || shift
+    case "$_act" in
+        ask|show)
+            [ -f "$ETC/stopped" ] && { err "客户端已停止，先启动"; return 1; }
+            info "正在查询各 VPS"
+            refresh_latest; vps_all; date +%s >"$VPS_CACHE"
+            each_node vps_line; vps_hint
+            [ "$_act" = ask ] || return 0
+            printf '  输入要升级的序号（可多个，用空格隔开），all 为全部，回车返回: ' >&2
+            read -r _vi || _vi=""
+            [ -n "$_vi" ] || return 0
+            # shellcheck disable=SC2086
+            set -f; set -- $_vi; set +f ;;
+        upgrade) [ $# -gt 0 ] || set -- all ;;
+        *) err "用法: $NAME vps [show | upgrade [序号...|all]]"; return 1 ;;
+    esac
+    _ids=""
+    if [ "$1" = all ]; then _ids=$(active_nodes)
+    else
+        for _k in "$@"; do
+            _x2=$(node_at "$_k") || { err "没有序号为 $_k 的节点"; return 1; }
+            ( use_node "$_x2"; ! is_off ) || { err "序号 $_k 的节点已停用，先启用"; return 1; }
+            _ids="$_ids $_x2"
+        done
+    fi
+    # 先全部触发，再逐个等结果，总时间约等于最慢的一台
+    _go=""; _vbad=0
+    for _q in $_ids; do if ( use_node "$_q"; vps_trigger ); then _go="$_go $_q"; else _vbad=1; fi; done
+    [ -n "$_go" ] || return 1
+    info "升级时对应节点会断开几秒，最多等 5 分钟"
+    _dl=$(( $(date +%s) + 300 ))
+    for _q in $_go; do ( use_node "$_q"; vps_wait "$_dl" ) || _vbad=1; done
+    return $_vbad
+}
+
+do_test() {
+    need_installed || return 1
+    _tb=0; each_active test_node || _tb=1
+    vps_hint
+    return $_tb
+}
 
 test_node() {
     if probe; then
         _ip=$(curl -s -m 8 --socks5-hostname "127.0.0.1:$(socks_port)" https://api.ipify.org 2>/dev/null)
-        ok "「$NODE」隧道正常${_ip:+，出口 IP $_ip}"; return 0
+        vps_query
+        ok "「$NODE」隧道正常${_ip:+，出口 IP $_ip}${V_VER:+，Tsubasa $V_VER}"; return 0
     fi
     err "「$NODE」经 127.0.0.1:$(socks_port) 无法访问外网"
     listening "$(socks_port)" || info "SOCKS5 端口没有监听，执行 $NAME restart 后再试"
@@ -1205,6 +1345,9 @@ usage() {
                        按节点限速（Mbit/s）和限制每秒新建连接数，0 为不限
   update [版本]        更新 yamabiko，默认最新版，失败自动换回；VPS 仍是旧协议时会拦住
   self-update          更新本脚本
+  vps [show]           查看各 VPS 上的 Tsubasa 版本，并可选择升级
+  vps upgrade [序号...|all]
+                       让 VPS 升级到最新版。VPS 上要先执行一次 mb --tsubasa remote on
   openclash [策略组]   接入 OpenClash；不写策略组则加入所有手动选择组，放在组内最后
   openclash-off        从 OpenClash 移除
   status | test | logs | start | stop | restart | uninstall
@@ -1266,6 +1409,7 @@ menu_header() {
     printf '\n  Tsubasa 路由器客户端\n' >&2
     if ! installed; then printf '  脚本版本  %s\n  尚未安装，选 1 开始\n\n' "$SCRIPT_VER" >&2; return 0; fi
     refresh_latest
+    [ -f "$ETC/stopped" ] || refresh_vps
     show_versions
     if oc_attached; then _oc="已接入"; else _oc="未接入"; fi
     printf '  OpenClash %s\n\n' "$_oc" >&2
@@ -1304,6 +1448,7 @@ menu() {
   10 查看日志
   11 卸载
   12 启用 / 停用节点
+  13 查看 / 升级各 VPS 上的 Tsubasa
    0 退出
 EOF
         printf '  请选择: ' >&2
@@ -1324,6 +1469,7 @@ EOF
             10) ( do_logs ) ;;
             11) ( do_uninstall ) ;;
             12) ( do_switch toggle ) ;;
+            13) ( do_vps ) ;;
             0) return 0 ;;
             '') continue ;;
             *) err "无效选择" ;;
@@ -1346,6 +1492,7 @@ case "${1:-menu}" in
     on|off) need_root; sync_self; _c=$1; shift; do_switch "$_c" "$@" ;;
     limit) need_root; sync_self; shift; do_limit "$@" ;;
     limits) apply_limits ;;
+    vps) need_root; sync_self; shift; do_vps "$@" ;;
     sync) need_root; sync_self ;;
     del) need_root; sync_self; do_del "${2:-}" ;;
     openclash-off) need_root; do_openclash_off ;;

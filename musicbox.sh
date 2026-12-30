@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.12 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.14 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,13 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.14
+#    • 路由器客户端：菜单顶部分别显示脚本和 yamabiko 的版本，并提示是否有新版
+#
+#  v0.3.13
+#    • 新增 mb --tsubasa transport auto：网关同时接受 UDP 和 fake-TCP，供运营商限制 UDP 的线路使用（菜单 18 → 19）
+#    • 路由器客户端：每个节点可选 UDP / TCP 伪装 / 自动，不通时自动换回；放宽 UDP 接收缓冲
 #
 #  v0.3.12
 #    • 路由器客户端：节点可单独启用 / 停用，停用的只保存不运行；添加、删除、启停时其他节点不断线
@@ -128,7 +135,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.12"
+readonly VERSION="0.3.14"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router+ts-latest"
@@ -15483,6 +15490,57 @@ _ts_limit() (  # [Mbit/s | off]
     if (( want == 0 )); then _ok "已取消限速"; else _ok "所有客户端合计下载不超过 $want Mbit/s"; fi
 )
 
+# 网关的传输方式：auto 时同一端口同时接受 UDP 和 fake-TCP，原有 UDP 客户端不受影响。
+_ts_transport_value() { sed -n 's/^transport = "\(.*\)"$/\1/p' "$TS_CONF" 2>/dev/null; }
+
+_ts_transport() (  # [auto | udp]
+    local want="${1:-}" cur bak lo hi p
+    _ts_gateway_profile || { _err "仅 Yamabiko 网关支持"; return 1; }
+    cur=$(_ts_transport_value); cur="${cur:-udp}"
+    if [[ -z "$want" ]]; then
+        _info "当前：$([[ "$cur" == auto ]] && echo "UDP + TCP 伪装" || echo "仅 UDP")"
+        _info "TCP 伪装（fake-TCP）用于运营商限制 UDP 的线路。会多占一些 CPU，UDP 正常时不需要"
+        _item 1 "UDP + TCP 伪装（客户端可任选）"
+        _item 2 "仅 UDP"
+        read -rp "  请选择（回车取消）: " want || return 1
+        case "$want" in 1) want=auto ;; 2) want=udp ;; '') return 0 ;; esac
+    fi
+    [[ "$want" == auto || "$want" == udp ]] || { _err "可选 auto 或 udp"; return 1; }
+    [[ "$want" != "$cur" ]] || { _info "传输方式未改变"; return 0; }
+    read -r lo hi < <(_ts_listen_range) && [[ -n "$hi" ]] || { _err "无法读取监听端口"; return 1; }
+    if [[ "$want" == auto ]]; then
+        for (( p = lo; p <= hi; p++ )); do
+            [[ -z "$(ss -H -ltn "sport = :$p" 2>/dev/null)" ]] || { _err "TCP $p 已被其他程序占用，无法启用 TCP 伪装"; return 1; }
+        done
+    fi
+    bak=$(mktemp "$TS_HOME/.transport.XXXXXX") && cp -p "$TS_CONF" "$bak" || return 1
+    trap 'rm -f -- "$bak"' EXIT
+    { grep -v '^transport = ' "$bak"; [[ "$want" == udp ]] || printf 'transport = "auto"\n'; } >"$TS_CONF" || {
+        cp -p "$bak" "$TS_CONF"; return 1; }
+    if svc status "$TS_SVC"; then
+        if ! _ts_start restart || { [[ "$want" == auto ]] && ! _ts_tcp_ready "$lo"; }; then
+            cp -p "$bak" "$TS_CONF"; _ts_start restart
+            _err "未能启用，已还原"; return 1
+        fi
+    fi
+    if [[ "$want" == auto ]]; then
+        _ok "已启用 TCP 伪装，原有 UDP 客户端照常使用"
+        _warn "请在云商安全组放行 TCP $lo$([[ "$hi" == "$lo" ]] || echo "-$hi")。NAT 机要确认端口映射包含 TCP"
+        _info "然后在路由器上输入 tsu → 5，把节点的传输方式改成 2"
+    else
+        _ok "已恢复为仅 UDP。使用 TCP 伪装的客户端需要改回 UDP"
+    fi
+)
+
+_ts_tcp_ready() {  # 端口。监听比进程启动稍晚
+    local i
+    for i in 1 2 3 4 5 6; do
+        [[ -n "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
 _ts_status() {
     local pid bin range cur n
     _ts_owned || { _info "Tsubasa 未安装或文件不完整"; return 1; }
@@ -15498,7 +15556,7 @@ _ts_status() {
         else
             _info "旧版单客户端网关（/30），可执行 mb --tsubasa migrate 迁移为多客户端，原客户端无需改动"
         fi
-        n=$(_ts_limit_value); _info "总下载限速：$([[ -n "$n" ]] && echo "$n Mbit/s" || echo 不限)（mb --tsubasa limit 修改）"
+        n=$(_ts_limit_value); _info "总下载限速：$([[ -n "$n" ]] && echo "$n Mbit/s" || echo 不限)（mb --tsubasa limit 修改），传输：$([[ "$(_ts_transport_value)" == auto ]] && echo "UDP + TCP 伪装" || echo "仅 UDP")"
         _info "客户端 Yamabiko 建议同为 $cur。协议版本 $(_ts_bin_wire "$TS_HOME/$bin")，不同协议版本之间不能连接"
     fi
     if pid=$(_ts_pid); then
@@ -15936,6 +15994,7 @@ _ts_action() {
         clients) _ts_client_list ;;
         router) _ts_router "${2:-router}" ;;
         limit) _ts_limit "${2:-}" ;;
+        transport) _ts_transport "${2:-}" ;;
         client-add) _ts_client_add "${2:-}" ;;
         client-del) _ts_client_remove "${2:-}" ;;
         client)
@@ -15982,6 +16041,7 @@ tsubasa_menu() {
         _item 16 "旧版单客户端网关迁移为多客户端"
         _item 17 "网关客户端管理（添加 / 移除 / 单独发布）"
         _item 18 "网关总限速（减轻 CPU 负载）"
+        _item 19 "传输方式（运营商限制 UDP 时启用 TCP 伪装）"
         _item 0 "返回"
         read -rp "  请选择: " choice || return 0
         case "$choice" in
@@ -15989,7 +16049,7 @@ tsubasa_menu() {
             4) action=status ;; 5) action=start ;; 6) action=stop ;;
             7) action=restart ;; 8) action=logs ;; 9) action=remove ;;
             10) action=sub ;; 11) action=publish ;; 12) action=unpublish ;; 13) action=sub-off ;;
-            14) action="export" ;; 15) action=upgrade ;; 16) action=migrate ;; 18) action=limit ;;
+            14) action="export" ;; 15) action=upgrade ;; 16) action=migrate ;; 18) action=limit ;; 19) action=transport ;;
             17)
                 if ! _ts_owned; then _err "尚未安装 Tsubasa"; _pause
                 elif _ts_need_peers; then _ts_clients_menu
@@ -18844,9 +18904,9 @@ case "${1:-}" in
         case "${2:-menu}" in
             menu) tsubasa_menu ;;
             check|status|sub-off|migrate|clients) _ts_action "$2" ;;
-            upgrade|export|publish|unpublish|client|client-add|client-del|router|limit) _ts_action "$2" "${3:-}" ;;
+            upgrade|export|publish|unpublish|client|client-add|client-del|router|limit|transport) _ts_action "$2" "${3:-}" ;;
             sub) _ts_action sub "${3:-}" ;;
-            *) _err "用法: $0 --tsubasa [check|status|upgrade [版本]|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|limit [速度|off]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
+            *) _err "用法: $0 --tsubasa [check|status|upgrade [版本]|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|limit [速度|off]|transport [auto|udp]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
         esac
         exit $? ;;
     --tslink)
@@ -18912,6 +18972,7 @@ case "${1:-}" in
   --tsubasa unpublish [名称] 撤销该客户端的专用 Yamabiko 链接
   --tsubasa upgrade [版本]  原地升级 Tsubasa 与加固通道，默认最新版，失败自动回退。协议换代时先提示
   --tsubasa limit [速度]    网关发往所有客户端的总下载限速（Mbit/s，off 取消）
+  --tsubasa transport [方式] auto 同时接受 UDP 和 TCP 伪装，udp 仅 UDP
   --tsubasa migrate         旧版单客户端网关迁移为多客户端（原客户端配置不变）
   --tsubasa clients         列出网关客户端
   --tsubasa client-add 名称 / client-del 名称

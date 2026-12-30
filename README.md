@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.12`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.14`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -415,7 +415,7 @@ tsubasa-router install
 
 **菜单**
 
-在路由器上输入 `tsu` 打开菜单。顶部显示所有节点的状态、地址和限速，下面可以添加、改名、排序、删除节点，设置限速，升级脚本和 Yamabiko。系统里已有别的 `tsu` 命令时不会覆盖，请改用 `tsubasa-router`。
+在路由器上输入 `tsu` 打开菜单。顶部显示脚本和 Yamabiko 的版本、是否有新版（后台查询 GitHub，结果缓存 6 小时，不会自动升级），以及所有节点的状态、地址和限速，下面可以添加、改名、排序、删除节点，设置限速，升级脚本和 Yamabiko。系统里已有别的 `tsu` 命令时不会覆盖，请改用 `tsubasa-router`。
 
 **限速与限流**
 
@@ -433,6 +433,16 @@ tsubasa-router install
 - 限速只针对 TCP，UDP（游戏、语音、QUIC）不受限制。实际速度可能比设定值高一成左右。
 - 下载限速和新建连接限制需要系统带 `nft`（OpenWrt 22.03 起自带）。
 - 这里只管这台路由器。要保护 VPS 不被所有客户端跑满，在 VPS 上执行 `mb --tsubasa limit 280`（或 `18 → 18`），限制全部客户端合计的 TCP 下载速度，`off` 取消。
+
+**运营商限制 UDP 时：TCP 伪装**
+
+UDP 被限速时，隧道再优化也快不起来。可以让隧道套上 TCP 头（上游的 fake-TCP），仍然是流模式：
+
+1. 在 VPS 上执行 `mb --tsubasa transport auto`（或 `18 → 19`），同一端口同时接受 UDP 和 TCP 伪装，原有客户端不受影响。
+2. 在安全组放行同一端口的 **TCP**。NAT 机要确认端口映射包含 TCP。
+3. 在路由器上执行 `tsubasa-router limit 1 transport=tcp`（或 `tsu → 5`）。连不上会自动换回原来的方式。
+
+`transport=auto` 平时用 UDP，发现 TCP 伪装更快时自动切换，`transport=udp` 恢复默认。TCP 伪装需要原始套接字，所以这种节点的 yamabiko 以 root 运行，其他节点仍是 `nobody`。它会多占一些 VPS 的 CPU，UDP 正常时不需要开。两端都用 313.05 或更新版本效果更好。
 
 **路由器上的命令**
 
@@ -594,6 +604,7 @@ tc qdisc show
 | `mb --tsubasa unpublish [名称]` | 撤销原生订阅链接 |
 | `mb --tsubasa upgrade [版本]` | 原地升级网关、转发与加固通道，默认最新版，失败自动回退 |
 | `mb --tsubasa limit [速度]` | 网关发往全部客户端的总下载限速（Mbit/s），`off` 取消 |
+| `mb --tsubasa transport [auto\|udp]` | 网关是否同时接受 TCP 伪装，见 [TCP 伪装](#openwrt-路由器接入-openclash) |
 | `mb --tsubasa migrate` | 旧版 `/30` 单客户端网关迁移为多客户端 |
 | `mb --tsubasa clients` | 列出网关客户端 |
 | `mb --tsubasa router [名称]` | 生成 OpenWrt 路由器的安装命令与接入码 |
@@ -688,6 +699,16 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.14
+
+- 路由器客户端：菜单顶部分别显示脚本和 Yamabiko 的版本，并提示是否有新版。
+
+### v0.3.13
+
+- 新增 `mb --tsubasa transport auto`，网关同时接受 UDP 和 TCP 伪装（fake-TCP），供限制 UDP 的线路使用。
+- 路由器客户端：每个节点可选 UDP、TCP 伪装或自动，连不上时自动换回。
+- 路由器客户端：启动时把系统的 UDP 接收缓冲上限放宽到 8 MB，减少高速下载时的丢包。
 
 ### v0.3.12
 

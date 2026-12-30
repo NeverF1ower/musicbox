@@ -17,7 +17,7 @@
 #    不在公网线路上丢包，因此不会增加重传。上传限速用 yamabiko 自己的 max-rate
 #═══════════════════════════════════════════════════════════════════════════════
 
-SCRIPT_VER="0.3.12"
+SCRIPT_VER="0.3.14"
 END_MARK="# END tsubasa-openwrt.sh"      # 最后一行，用来确认下载完整
 SCRIPT_URL="https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh"
 
@@ -42,6 +42,7 @@ LINK="$R/usr/bin/$NAME"
 MENU_LINK="$R/usr/bin/tsu"      # 菜单快捷命令
 ORDER="$ETC/order"
 NFT_TABLE="tsubasa_router"
+VER_CACHE="$R/tmp/$NAME.latest"    # 时间 最新脚本 最新 yamabiko
 CRON="$R/etc/crontabs/root"
 CRON_TAG="#$NAME-watchdog"
 OC_INIT="$R/etc/init.d/openclash"
@@ -290,9 +291,10 @@ udp = false
 EOF
 }
 
-# 把本节点的上传限速和多路径数写进配置。更换接入码后也会重新套用
+# 把本节点的上传限速、多路径数和传输方式写进配置。更换接入码后也会重新套用
 tune_conf() {  # 文件
-    _up=$(setting up 0); _pt=$(setting paths 0)
+    _up=$(setting up 0); _pt=$(setting paths 0); _tr=$(setting transport udp)
+    sed -i "s/^transport = .*/transport = \"$_tr\"/" "$1" || return 1
     sed -i '/^max-rate = /d' "$1" || return 1
     [ "$_pt" = 0 ] || sed -i "s/^paths = .*/paths = $_pt/" "$1" || return 1
     [ "$_up" = 0 ] || sed -i "s/^paths = .*/&\\
@@ -402,6 +404,9 @@ USE_PROCD=1
 start_service() {
     local conf id
     [ -x "$BIN" ] || return 1
+    # 默认只有 208 KB，高速下载时瞬间到达的数据放不下。上游建议 4–8 MB
+    [ "\$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 8388608)" -ge 8388608 ] ||
+        { echo 8388608 >/proc/sys/net/core/rmem_max; } 2>/dev/null
     for conf in "$ETC/yamabiko.toml" "$ETC"/nodes/*/yamabiko.toml; do
         [ -f "\$conf" ] || continue
         grep -qx 'off=1' "\${conf%/*}/settings" 2>/dev/null && continue
@@ -410,7 +415,8 @@ start_service() {
         procd_open_instance "node\$id"
         procd_set_param command "$BIN" -config "\$conf"
         # gid 65534：OpenClash 的规则跳过该组，yamabiko 到 VPS 的流量不会再被代理一次
-        procd_set_param user nobody
+        # fake-TCP 要用原始套接字，只有这种节点以 root 运行，其余为 nobody。所属组不变
+        if grep -q '^transport = "faketcp' "\$conf"; then procd_set_param user root; else procd_set_param user nobody; fi
         procd_set_param group nogroup
         procd_set_param limits nofile="65535 65535"
         procd_set_param respawn 3600 5 0
@@ -519,7 +525,9 @@ limit_text() {
     [ "$_t1" = 0 ] || _o="$_o 下载≤${_t1}M"
     [ "$_t2" = 0 ] || _o="$_o 上传≤${_t2}M"
     [ "$_t3" = 0 ] || _o="$_o 新连接≤${_t3}/秒"
-    printf '%s' "${_o:- 不限速}" | sed 's/^ //'
+    _o="${_o:- 不限速}"
+    case "$(setting transport udp)" in faketcp) _o="$_o · TCP 伪装" ;; faketcp-auto) _o="$_o · 自动传输" ;; esac
+    printf '%s' "$_o" | sed 's/^ //'
 }
 
 limit_rules() {
@@ -560,7 +568,20 @@ ask_limit() {  # 提示 当前值 上限 -> L_VAL，回车保留
     done
 }
 
-do_limit() {  # [序号|all] [off | down= up= conn= paths=]
+tr_name() { case "$1" in faketcp) echo "TCP 伪装" ;; faketcp-auto) echo "自动" ;; *) echo UDP ;; esac; }
+
+# 换传输方式后重启节点。先用 start 让 procd 换成对应的用户，再确保进程读到新配置
+apply_transport() {  # 原来的方式
+    "$INIT" start; restart_node; sleep 1
+    if wait_listen && probe_wait 25; then return 0; fi
+    err "「$NODE」用 $(tr_name "$(setting transport udp)") 连不上，正在换回 $(tr_name "$1")"
+    info "请确认 VPS 已执行 mb --tsubasa transport auto，并在安全组（NAT 机为端口映射）放行同一端口的 TCP"
+    if [ "$1" = udp ]; then set_setting transport ""; else set_setting transport "$1"; fi
+    tune_conf "$CONF"; "$INIT" start; restart_node; sleep 1; wait_listen
+    return 1
+}
+
+do_limit() {  # [序号|all] [off | down= up= conn= paths= transport=]
     need_installed || return 1
     _tg="${1:-}"; [ $# = 0 ] || shift
     if [ -z "$_tg" ] && [ "$(node_count)" -gt 1 ]; then
@@ -575,7 +596,7 @@ do_limit() {  # [序号|all] [off | down= up= conn= paths=]
         *) _ids=$(node_at "$_tg") || { err "没有序号为 $_tg 的节点"; return 1; } ;;
     esac
     use_node "$(printf '%s\n' "$_ids" | head -n 1)"
-    V_down=$(setting down 0); V_up=$(setting up 0); V_conn=$(setting conn 0); V_paths=$(sed -n 's/^paths = //p' "$CONF"); V_paths=${V_paths:-1}
+    V_down=$(setting down 0); V_up=$(setting up 0); V_conn=$(setting conn 0); V_paths=$(sed -n 's/^paths = //p' "$CONF"); V_paths=${V_paths:-1}; V_tr=$(setting transport udp)
     if [ $# = 0 ]; then
         info "每个节点单独计算，单位 Mbit/s，0 表示不限，回车保留当前值"
         ask_limit "下载限速" "$V_down" 10000; V_down=$L_VAL
@@ -583,29 +604,39 @@ do_limit() {  # [序号|all] [off | down= up= conn= paths=]
         ask_limit "每秒最多新建连接数（家用建议 50–200）" "$V_conn" 10000; V_conn=$L_VAL
         while :; do ask_limit "多路径数 paths（1–8，一般用 2–3）" "$V_paths" 8; [ "$L_VAL" = 0 ] || break; done
         V_paths=$L_VAL
+        case "$V_tr" in faketcp) _td=2 ;; faketcp-auto) _td=3 ;; *) _td=1 ;; esac
+        info "传输方式：1 UDP（默认）  2 TCP 伪装（运营商限制 UDP 时用）  3 自动选择。2 和 3 需要 VPS 先执行 mb --tsubasa transport auto"
+        while :; do ask_limit "传输方式" "$_td" 3; [ "$L_VAL" = 0 ] || break; done
+        case "$L_VAL" in 2) V_tr=faketcp ;; 3) V_tr=faketcp-auto ;; *) V_tr=udp ;; esac
     fi
     for _kv in "$@"; do
         case "$_kv" in
             off) V_down=0; V_up=0; V_conn=0 ;;
             down=*) V_down=${_kv#*=} ;; up=*) V_up=${_kv#*=} ;; conn=*) V_conn=${_kv#*=} ;; paths=*) V_paths=${_kv#*=} ;;
-            *) err "不认识的参数 $_kv，可用 down= up= conn= paths= 或 off"; return 1 ;;
+            transport=udp) V_tr=udp ;; transport=tcp) V_tr=faketcp ;; transport=auto) V_tr=faketcp-auto ;;
+            *) err "不认识的参数 $_kv，可用 down= up= conn= paths= transport=udp|tcp|auto 或 off"; return 1 ;;
         esac
     done
     is_limit "$V_down" 10000 && is_limit "$V_up" 10000 && is_limit "$V_conn" 10000 && is_limit "$V_paths" 8 && [ "$V_paths" != 0 ] || {
         err "数值无效：速度和连接数为 0–10000 的整数，paths 为 1–8"; return 1; }
     [ "$V_down$V_conn" = 00 ] || has nft || { err "系统没有 nft（OpenWrt 22.03 起自带），只能设置上传限速和 paths"; return 1; }
+    _ret=0
     for _id in $_ids; do
         use_node "$_id"
+        _otr=$(setting transport udp)
+        if [ "$V_tr" = udp ]; then set_setting transport ""; else set_setting transport "$V_tr"; fi
         set_setting down "$V_down"; set_setting up "$V_up"; set_setting conn "$V_conn"
         [ "$V_paths" = "$(sed -n 's/^paths = //p' "$CONF")" ] || set_setting paths "$V_paths"
         _old_conf=$(cat "$CONF"); tune_conf "$CONF" || return 1
         # 上传限速和 paths 写在配置里，改动后要重启该节点。下载和连接限制立即生效
         if [ "$_old_conf" != "$(cat "$CONF")" ] && [ ! -f "$ETC/stopped" ] && ! is_off; then
-            info "正在重启节点「$NODE」"; restart_node; sleep 1; wait_listen || warn "节点「$NODE」没有就绪，请稍后查看状态"
+            info "正在重启节点「$NODE」"
+            if [ "$_otr" != "$V_tr" ]; then apply_transport "$_otr" || _ret=1
+            else restart_node; sleep 1; wait_listen || warn "节点「$NODE」没有就绪，请稍后查看状态"; fi
         fi
         ok "「$NODE」$(limit_text)，paths $V_paths"
     done
-    apply_limits
+    apply_limits && return $_ret
 }
 
 #── OpenClash ────────────────────────────────────────────────────────────────
@@ -1116,7 +1147,7 @@ do_uninstall() {
     cron_set off
     each_node clear_state
     ! has nft || nft delete table inet "$NFT_TABLE" 2>/dev/null
-    unlink_menu; rm -rf "$LIB" "$ETC"; rm -f "$LINK"
+    unlink_menu; rm -rf "$LIB" "$ETC"; rm -f "$LINK" "$VER_CACHE"
     ok "已卸载。VPS 上对应的客户端可用 mb --tsubasa client-del <名称> 移除"
     [ "$_oc" = no ] || oc_restart
 }
@@ -1170,7 +1201,7 @@ usage() {
   on | off [序号...]   启用或停用节点。停用的只保存，不运行，不占内存
   rename [序号] [名称] 修改节点名称，可带国旗（:us: 会换成 🇺🇸）
   order [新顺序]       调整节点顺序，如 order 3 1 2
-  limit [序号|all] [down=100 up=20 conn=100 paths=2 | off]
+  limit [序号|all] [down=100 up=20 conn=100 paths=2 transport=udp|tcp|auto | off]
                        按节点限速（Mbit/s）和限制每秒新建连接数，0 为不限
   update [版本]        更新 yamabiko，默认最新版，失败自动换回；VPS 仍是旧协议时会拦住
   self-update          更新本脚本
@@ -1181,12 +1212,63 @@ usage() {
 EOF
 }
 
+# 最新版本缓存 6 小时，查询失败时 10 分钟后再试。结果在 L_SCRIPT 和 L_YB，未知为 -
+read_latest() {
+    L_TIME=0; L_SCRIPT=-; L_YB=-
+    [ ! -f "$VER_CACHE" ] || read -r L_TIME L_SCRIPT L_YB <"$VER_CACHE"
+    case "$L_TIME" in ''|*[!0-9]*) L_TIME=0 ;; esac
+    printf '%s\n' "$L_SCRIPT" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || L_SCRIPT=-
+    is_rel "$L_YB" || L_YB=-
+}
+
+save_latest() { printf '%s %s %s\n' "$(date +%s)" "$1" "$2" >"$VER_CACHE.new" && mv -f "$VER_CACHE.new" "$VER_CACHE"; }
+
+check_latest() {
+    _cs=$(fetch_direct "$SCRIPT_URL" | sed -n 's/^SCRIPT_VER="\([0-9.]*\)"$/\1/p' | head -n 1)
+    _cy=$(latest_rel)
+    save_latest "${_cs:--}" "${_cy:--}"
+}
+
+refresh_latest() {  # 后台查询，不拖慢菜单。只有第一次最多等 3 秒
+    has curl || return 0
+    read_latest
+    _ttl=21600; [ "$L_SCRIPT" != - ] && [ "$L_YB" != - ] || _ttl=600
+    _age=$(($(date +%s) - L_TIME))
+    [ "$_age" -lt 0 ] || [ "$_age" -ge "$_ttl" ] || return 0
+    _first=$L_TIME
+    save_latest "$L_SCRIPT" "$L_YB"     # 先占位，避免重复查询
+    check_latest >/dev/null 2>&1 </dev/null &
+    [ "$_first" = 0 ] || return 0
+    for _i in 1 2 3; do
+        sleep 1; read_latest
+        [ "$L_SCRIPT" = - ] && [ "$L_YB" = - ] || return 0
+    done
+}
+
+ver_note() {  # 最新版 是否有新版(命令...)
+    _nv="$1"; shift
+    if [ "$_nv" = - ]; then printf '暂时查不到最新版'
+    elif "$@"; then printf '\033[33m有新版 %s，选 8 升级\033[0m' "$_nv"
+    else printf '\033[32m已是最新\033[0m'; fi
+}
+
+yb_outdated() { ! rel_ge "$1" "$L_YB"; }
+
+show_versions() {
+    read_latest
+    _bv=$(bin_version)
+    printf '  脚本版本  %-9s %b\n' "$SCRIPT_VER" "$(ver_note "$L_SCRIPT" ver_newer "$L_SCRIPT" "$SCRIPT_VER")" >&2
+    printf '  yamabiko  %-9s %b\n' "$_bv" "$(ver_note "$L_YB" yb_outdated "$_bv")" >&2
+}
+
 menu_header() {
     [ ! -t 2 ] || printf '\033[H\033[2J' >&2
-    printf '\n  Tsubasa 路由器客户端 %s\n' "$SCRIPT_VER" >&2
-    if ! installed; then printf '  尚未安装，选 1 开始\n\n' >&2; return 0; fi
-    if oc_attached; then _oc="已接入 OpenClash"; else _oc="未接入 OpenClash"; fi
-    printf '  yamabiko %s · %s\n\n' "$(bin_version)" "$_oc" >&2
+    printf '\n  Tsubasa 路由器客户端\n' >&2
+    if ! installed; then printf '  脚本版本  %s\n  尚未安装，选 1 开始\n\n' "$SCRIPT_VER" >&2; return 0; fi
+    refresh_latest
+    show_versions
+    if oc_attached; then _oc="已接入"; else _oc="未接入"; fi
+    printf '  OpenClash %s\n\n' "$_oc" >&2
     each_node node_line
     printf '\n' >&2
 }
@@ -1214,7 +1296,7 @@ menu() {
    2 修改名称
    3 调整顺序
    4 删除节点
-   5 限速与限流
+   5 限速、限流与传输方式
    6 测试所有节点
    7 OpenClash 接入
    8 升级程序（脚本和 yamabiko）

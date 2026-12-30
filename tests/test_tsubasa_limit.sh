@@ -27,6 +27,17 @@ rm "$TEST_ROOT/ok"; _ts_limit 50 2>/dev/null && fail "failed restart reported su
 touch "$TEST_ROOT/ok"; _ts_limit off 2>/dev/null; cmp -s "$TS_CONF" "$TEST_ROOT/orig" || fail "off must restore the original file"
 [[ -z "$(find "$TS_HOME" -name '.limit.*')" ]] || fail "temporary files left"
 sed -i '/^streams/d' "$TS_CONF"; _ts_limit 50 2>/dev/null && fail "accepted without streams"
+# 传输方式：校验、端口占用、未监听 TCP 时还原
+printf '%s\nlisten = ":15300-15301"\nmode = "server"\nstreams = true\npeers = "x"\n' "$TS_MARK" >"$TS_CONF"; cp "$TS_CONF" "$TEST_ROOT/orig"
+sleep() { :; }; TCP=""; ss() { [[ -z "$TCP" ]] || echo LISTEN; }
+_ts_start() { [[ "$(_ts_transport_value)" != auto || -n "${NOTCP:-}" ]] || TCP=1; }
+_ts_transport auto >/dev/null 2>&1 || fail "enable fake-TCP"
+grep -Fxq 'transport = "auto"' "$TS_CONF" || fail "transport written"
+_ts_transport quic >/dev/null 2>&1 && fail "accepted a bad transport"
+_ts_transport udp >/dev/null 2>&1; cmp -s "$TS_CONF" "$TEST_ROOT/orig" || fail "udp must restore the original file"
+NOTCP=1; _ts_transport auto >/dev/null 2>&1 && fail "no TCP listener reported as success"; cmp -s "$TS_CONF" "$TEST_ROOT/orig" || fail "transport not rolled back"
+TCP=1; _ts_transport auto >/dev/null 2>&1 && fail "TCP port in use accepted"
+unset -f sleep ss; unset NOTCP
 pass "gateway limit is validated, replaced, removed and rolled back"
 
 # --- 路由器
@@ -53,6 +64,18 @@ do_limit 2 down=80 2>/dev/null; [ "$(wc -l <"$TR_TEST_ROOT/rn")" = 1 ] || die "d
 for bad in down=-1 down=1.5 up=abc conn=99999 paths=0 paths=9 speed=1 'down=5;x' down=007; do do_limit 2 "$bad" 2>/dev/null && die "accepted $bad"; done
 [ "$(setting down)" = 80 ] || die "bad value saved"
 printf '\n\n\n2\n' | do_limit 2 >/dev/null 2>&1; use_node 2; grep -qx 'paths = 2' "$CONF" && grep -qx 'max-rate = "20M"' "$CONF" || die "interactive paths"
+
+# 传输方式：写进配置、只让该节点用 root；不通时换回
+cp "$INIT" "$TR_TEST_ROOT/init.keep"; printf '#!/bin/sh\n%s\necho "$1" >>"%s/svc0"\n' "$MARK" "$TR_TEST_ROOT" >"$INIT"; chmod 755 "$INIT"
+probe_wait() { [ ! -f "$TR_TEST_ROOT/notcp" ] || ! grep -q faketcp "$CONF"; }
+do_limit 2 transport=tcp >/dev/null 2>&1 || die "transport"; use_node 2
+grep -qx 'transport = "faketcp"' "$CONF" && [ "$(setting transport)" = faketcp ] && [ "$(setting down)" = 80 ] && grep -qx start "$TR_TEST_ROOT/svc0" || die "transport saved"
+use_node 1; grep -qx 'transport = "udp"' "$CONF" || die "other node changed"
+do_limit 2 transport=udp >/dev/null 2>&1; : >"$TR_TEST_ROOT/notcp"
+do_limit 2 transport=auto >/dev/null 2>&1 && die "unreachable transport reported as success"
+use_node 2; grep -qx 'transport = "udp"' "$CONF" && [ -z "$(setting transport)" ] || die "transport not rolled back"
+do_limit 2 transport=quic >/dev/null 2>&1 && die "bad transport accepted"
+rm "$TR_TEST_ROOT/notcp"; mv "$TR_TEST_ROOT/init.keep" "$INIT"
 
 # 更换接入码后仍保留；改名和端口写入不丢设置
 C_SERVER=192.0.2.9:1; write_conf "$CONF" 17892; tune_conf "$CONF"; grep -qx 'paths = 2' "$CONF" && [ "$(grep -c '^max-rate' "$CONF")" = 1 ] || die "tuning lost with a new code"
@@ -113,6 +136,17 @@ sed 's/^SCRIPT_VER=.*/SCRIPT_VER="0.3.1"/' "$SELF" >"$NEW"; do_self_update 2>/de
 sed 's/^SCRIPT_VER=.*/SCRIPT_VER="9.0.10"/' "$SELF" | head -n 300 >"$NEW"; do_self_update 2>/dev/null && die "truncated script accepted"
 echo '<html>404</html>' >"$NEW"; do_self_update 2>/dev/null && die "html accepted"
 sed 's/^SCRIPT_VER=.*/SCRIPT_VER="9.0.10"/' "$SELF" >"$NEW"; do_self_update >/dev/null 2>&1; [ "$(script_ver)" = 9.0.10 ] || die "not updated"
+# 版本显示：新旧判断、查询失败、缓存期内不重复查询
+bin_version() { echo 313.91; }; has() { [ "$1" = curl ] || command -v "$1" >/dev/null 2>&1; }
+latest_rel() { echo x >>"$TR_TEST_ROOT/q"; echo 313.95; }; fetch_direct() { echo 'SCRIPT_VER="0.3.1"'; }
+refresh_latest; wait; V=$(show_versions 2>&1)
+printf '%s' "$V" | grep -q '脚本版本.*已是最新' && printf '%s' "$V" | grep -q 'yamabiko  313.91 .*有新版 313.95' || die "version lines: $V"
+refresh_latest; wait; [ "$(wc -l <"$TR_TEST_ROOT/q")" -eq 1 ] || die "cache ignored"
+echo "1 0.3.99 313.91" >"$VER_CACHE"; V=$(show_versions 2>&1); printf '%s' "$V" | grep -q '有新版 0.3.99' && printf '%s' "$V" | grep -q 'yamabiko.*已是最新' || die "newer script not shown"
+refresh_latest; wait; [ "$(wc -l <"$TR_TEST_ROOT/q")" -eq 2 ] || die "expired cache not refreshed"
+latest_rel() { return 1; }; fetch_direct() { return 1; }; rm "$VER_CACHE"; refresh_latest; wait
+[ "$(show_versions 2>&1 | grep -c 暂时查不到)" = 2 ] || die "failed lookup"
+printf 'junk $(id) ; x\n' >"$VER_CACHE"; show_versions 2>&1 | grep -q 暂时查不到 || die "bad cache content"
 ver_newer 0.3.10 0.3.9 && ! ver_newer 0.3.9 0.3.10 && ! ver_newer 0.3.9 0.3.9 || die "version compare"
 IN
 # shellcheck source=openwrt_path.sh

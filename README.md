@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.18`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.19`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -426,13 +426,29 @@ tsubasa-router install
 | 下载限速（Mbit/s） | 限制路由器本机的 SOCKS5 连接，VPS 随之降速，不增加公网重传。立即生效 |
 | 上传限速（Mbit/s） | 使用 Yamabiko 的 `max-rate`，改动时该节点重连几秒 |
 | 每秒新建连接数 | 避免 BT、测速等瞬间打开大量连接。超出的连接稍后自动重试 |
-| 多路径数 paths | 1–8，改动时该节点重连几秒 |
+| 多路径数 paths | 1–8，改动时该节点重连几秒。统一设置见菜单 `14`，或 `tsubasa-router paths 3` |
 
-例如 `tsubasa-router limit 1 down=100 up=20 conn=100`，取消用 `tsubasa-router limit 1 off`，全部节点把序号换成 `all`。
+例如 `tsubasa-router limit 1 down=100 up=20 conn=100`，取消用 `tsubasa-router limit 1 off`，全部节点把序号换成 `all`。没有写的项目，各节点保持原样。
 
 - 限速只针对 TCP，UDP（游戏、语音、QUIC）不受限制。实际速度可能比设定值高一成左右。
 - 下载限速和新建连接限制需要系统带 `nft`（OpenWrt 22.03 起自带）。
 - 这里只管这台路由器。要保护 VPS 不被所有客户端跑满，在 VPS 上执行 `mb --tsubasa limit 280`（或 `18 → 18`），限制全部客户端合计的 TCP 下载速度，`off` 取消。
+
+**负载均衡和带宽叠加（v0.3.19 起）**
+
+菜单 `15` 或 `tsubasa-router balance`，把几个节点合成 OpenClash 里的一个选项：
+
+| 方式 | 效果 | 适合 |
+| --- | --- | --- |
+| 按网站（`site`） | 同一网站固定走一台，不同网站分到各台 | 日常使用，不容易掉登录 |
+| 按连接（`conn`） | 每条连接轮流走各台，多线程下载可叠加带宽。网站会看到多个 IP | 下载 |
+
+例如 `tsubasa-router balance add site 1 2 3 4 name=:us: 均衡`。建议只合并同一国家的节点。不通的节点会自动避开。
+
+- 由 OpenClash 内核的 `load-balance` 组实现，复用现有节点和密钥，不增加常驻进程，VPS 端不用改。
+- 它不看各台的带宽大小。带宽相差很大时，不要放在同一组。
+- 单条连接不会变快，带宽叠加只对多连接下载有效，总速度也不会超过家里的宽带。
+- Yamabiko 自带的 `by:site`、`by:connection` 和 `goes:last` 只能在网卡模式使用，本脚本用的是 SOCKS5 模式。
 
 **运营商限制 UDP 时：TCP 伪装**
 
@@ -461,6 +477,8 @@ UDP 被限速时，隧道再优化也快不起来。可以让隧道套上 TCP �
 | `tsubasa-router order [新顺序]` | 调整节点顺序，如 `order 3 1 2` |
 | `tsubasa-router limit [序号\|all] [...]` | 限速与限流，见上文 |
 | `tsubasa-router self-update` | 更新脚本本身 |
+| `tsubasa-router paths [数量] [序号...]` | 统一设置多路径数，默认用于全部节点 |
+| `tsubasa-router balance [list\|add\|del]` | 管理负载均衡组 |
 | `tsubasa-router vps [show]` | 查看各 VPS 上的 Tsubasa 版本 |
 | `tsubasa-router vps upgrade [序号...\|all]` | 让 VPS 升级到最新版 |
 | `tsubasa-router status` / `test` / `logs` | 查看状态、测试隧道、查看日志 |
@@ -711,6 +729,12 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.19
+
+- 路由器客户端：第 14 项统一设置所有节点的多路径数（`tsubasa-router paths 3`），节点表格增加 paths 一列。
+- 路由器客户端：第 15 项把几个节点合成 OpenClash 负载均衡组，可按网站或按连接分担。
+- 修复：给全部节点改某一项设置时，第一个节点的其他限速会套用到所有节点。
 
 ### v0.3.18
 

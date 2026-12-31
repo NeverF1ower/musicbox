@@ -81,6 +81,16 @@ rm "$TR_TEST_ROOT/notcp"; mv "$TR_TEST_ROOT/init.keep" "$INIT"
 C_SERVER=192.0.2.9:1; write_conf "$CONF" 17892; tune_conf "$CONF"; grep -qx 'paths = 2' "$CONF" && [ "$(grep -c '^max-rate' "$CONF")" = 1 ] || die "tuning lost with a new code"
 write_settings 17892 X; [ "$(setting down)/$(setting name)" = 80/X ] || die "settings lost"
 do_limit all down=10 2>/dev/null; [ "$(grep -c 'sport' "$TR_TEST_ROOT/nft")" = 3 ] || die "all nodes"
+# 统一改 paths 只动 paths，各节点自己的限速保留
+do_limit 2 down=77 up=20 2>/dev/null; do_limit 3 down=33 2>/dev/null; : >"$TR_TEST_ROOT/rn"
+do_paths 5 >/dev/null 2>&1 || die "paths"
+for i in 1 2 3; do use_node $i; [ "$(conf_paths)" = 5 ] || die "paths of node $i"; done
+[ "$(use_node 2; setting down 0)$(use_node 2; setting up 0)$(use_node 3; setting down 0)$(use_node 1; setting down 0)" = 77203310 ] || die "paths overwrote other limits"
+[ "$(sort -u "$TR_TEST_ROOT/rn" | wc -l)" = 3 ] || die "paths must restart every changed node"
+: >"$TR_TEST_ROOT/rn"; do_paths 5 >/dev/null 2>&1; [ ! -s "$TR_TEST_ROOT/rn" ] || die "unchanged paths restarted nodes"
+printf '2\n1 3\n' | do_paths >/dev/null 2>&1; [ "$(use_node 1; conf_paths)$(use_node 2; conf_paths)$(use_node 3; conf_paths)" = 252 ] || die "paths of chosen nodes"
+for bad in 0 9 x 2.5; do do_paths $bad >/dev/null 2>&1 && die "paths accepted $bad"; done; do_paths 3 9 >/dev/null 2>&1 && die "paths accepted a missing node"
+do_limit all paths=3 >/dev/null 2>&1
 do_limit all off 2>/dev/null; grep -q 'chain' "$TR_TEST_ROOT/nft" && die "off must remove the rules"
 use_node 2; grep -q max-rate "$CONF" && die "upload limit left"
 use_node 1; [ "$(setting probe)" = http://p/ ] || die "probe setting lost"

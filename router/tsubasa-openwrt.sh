@@ -17,7 +17,7 @@
 #    不在公网线路上丢包，因此不会增加重传。上传限速用 yamabiko 自己的 max-rate
 #═══════════════════════════════════════════════════════════════════════════════
 
-SCRIPT_VER="0.3.18"
+SCRIPT_VER="0.3.19"
 END_MARK="# END tsubasa-openwrt.sh"      # 最后一行，用来确认下载完整
 SCRIPT_URL="https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh"
 
@@ -154,7 +154,7 @@ node_state() {
 
 node_row() {  # 表格的一行，字段用制表符隔开
     _lt=$(limit_text | sed 's/≤//g; s/ · / /g'); [ "$_lt" != 不限速 ] || _lt=不限
-    printf '%s\t%s\t%b\t%b\t%s\t%s\t%s\n' "$POS" "$NODE" "$(node_state)" "$(vps_text)" "$(socks_port)" "$_lt" "$(conf_server)"
+    printf '%s\t%s\t%b\t%b\t%s\t%s\t%s\t%s\n' "$POS" "$NODE" "$(node_state)" "$(vps_text)" "$(socks_port)" "$(conf_paths)" "$_lt" "$(conf_server)"
 }
 
 term_cols() { { stty size </dev/tty; } 2>/dev/null | awk '{print $2}'; }   # 没有 stty 时为空
@@ -164,7 +164,7 @@ term_cols() { { stty size </dev/tty; } 2>/dev/null | awk '{print $2}'; }   # 没
 # 国旗换成两位国家代码：很多 SSH 终端显示不了国旗，宽度也不一致。窗口太窄时省去后面的列。
 show_nodes() {
     _tw=$(term_cols)
-    { printf '#\t节点\t状态\tTsubasa\t本机端口\t限速\t服务器\n'; each_node node_row; } | LC_ALL=C awk -F '\t' -v cols="${_tw:-0}" '
+    { printf '#\t节点\t状态\tTsubasa\t本机端口\tpaths\t限速\t服务器\n'; each_node node_row; } | LC_ALL=C awk -F '\t' -v cols="${_tw:-0}" '
         function scan(s,   n, i, c, k, cp) {   # 结果：W 显示宽度，T 换掉国旗后的文字
             W = 0; T = ""; n = length(s)
             for (i = 1; i <= n; i += k) {
@@ -187,9 +187,9 @@ show_nodes() {
         function rep(s, n,   r) { r = ""; while (n-- > 0) r = r s; return r }
         function rule(   j, o) { o = "+"; for (j = 1; j <= nc; j++) o = o rep("-", w[j] + 2) "+"; printf "  %s\n", o }
         BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i }
-        { for (j = 1; j <= 7; j++) { scan($j); t[NR, j] = T; d[NR, j] = W; if (W > w[j]) w[j] = W } }
+        { for (j = 1; j <= 8; j++) { scan($j); t[NR, j] = T; d[NR, j] = W; if (W > w[j]) w[j] = W } }
         END {
-            for (nc = 7; nc > 4; nc--) { tot = 3; for (j = 1; j <= nc; j++) tot += w[j] + 3; if (cols + 0 < 20 || tot <= cols) break }
+            for (nc = 8; nc > 4; nc--) { tot = 3; for (j = 1; j <= nc; j++) tot += w[j] + 3; if (cols + 0 < 20 || tot <= cols) break }
             rule()
             for (i = 1; i <= NR; i++) {
                 o = ""
@@ -604,15 +604,17 @@ is_limit() {  # 值 上限
     [ "${#1}" -le 5 ] && [ "$1" -le "$2" ]
 }
 
-ask_limit() {  # 提示 当前值 上限 -> L_VAL，回车保留
+ask_limit() {  # 提示 当前值 上限 -> L_VAL，直接回车则为空，表示不改
     while :; do
         printf '  %s [%s]: ' "$1" "$2" >&2
-        read -r _lv || _lv=""
-        L_VAL="${_lv:-$2}"
+        read -r L_VAL || L_VAL=""
+        [ -n "$L_VAL" ] || return 0
         is_limit "$L_VAL" "$3" && return 0
         err "请输入 0–$3 的整数"
     done
 }
+
+conf_paths() { _cp=$(sed -n 's/^paths = //p' "$CONF"); printf '%s\n' "${_cp:-1}"; }
 
 tr_name() { case "$1" in faketcp) echo "TCP 伪装" ;; faketcp-auto) echo "自动" ;; *) echo UDP ;; esac; }
 
@@ -627,62 +629,209 @@ apply_transport() {  # 原来的方式
     return 1
 }
 
-do_limit() {  # [序号|all] [off | down= up= conn= paths= transport=]
+do_limit() {  # [序号...|all] [off | down= up= conn= paths= transport=]。没提到的项目各节点保持原样
     need_installed || return 1
-    _tg="${1:-}"; [ $# = 0 ] || shift
-    if [ -z "$_tg" ] && [ "$(node_count)" -gt 1 ]; then
+    _tg=""
+    while [ $# -gt 0 ]; do case "$1" in all|a|[0-9]*) _tg="$_tg $1"; shift ;; *) break ;; esac; done
+    if [ -z "$_tg" ] && [ $# = 0 ] && [ "$(node_count)" -gt 1 ]; then
         show_nodes
-        printf '  设置哪个节点（序号，a 表示全部，回车取消）: ' >&2
+        printf '  设置哪些节点（序号，可多个，a 表示全部，回车取消）: ' >&2
         read -r _tg || _tg=""
         [ -n "$_tg" ] || { info "已取消"; return 0; }
     fi
-    case "$_tg" in
-        a|all) _ids=$(nodes) ;;
-        '') _ids=$(nodes) ;;
-        *) _ids=$(node_at "$_tg") || { err "没有序号为 $_tg 的节点"; return 1; } ;;
+    _ids=""
+    case " $_tg " in
+        "  "|*" a "*|*" all "*) _ids=$(nodes) ;;
+        *) for _k in $_tg; do _k2=$(node_at "$_k") || { err "没有序号为 $_k 的节点"; return 1; }; _ids="$_ids $_k2"; done ;;
     esac
-    use_node "$(printf '%s\n' "$_ids" | head -n 1)"
-    V_down=$(setting down 0); V_up=$(setting up 0); V_conn=$(setting conn 0); V_paths=$(sed -n 's/^paths = //p' "$CONF"); V_paths=${V_paths:-1}; V_tr=$(setting transport udp)
+    N_down=; N_up=; N_conn=; N_paths=; N_tr=
     if [ $# = 0 ]; then
+        # shellcheck disable=SC2086
+        set -- $_ids
+        if [ $# = 1 ]; then
+            use_node "$1"; _d1=$(setting down 0); _d2=$(setting up 0); _d3=$(setting conn 0); _d4=$(conf_paths)
+            case "$(setting transport udp)" in faketcp) _d5=2 ;; faketcp-auto) _d5=3 ;; *) _d5=1 ;; esac
+        else _d1=不变; _d2=不变; _d3=不变; _d4=不变; _d5=不变; fi
+        set --
         info "每个节点单独计算，单位 Mbit/s，0 表示不限，回车保留当前值"
-        ask_limit "下载限速" "$V_down" 10000; V_down=$L_VAL
-        ask_limit "上传限速" "$V_up" 10000; V_up=$L_VAL
-        ask_limit "每秒最多新建连接数（家用建议 50–200）" "$V_conn" 10000; V_conn=$L_VAL
-        while :; do ask_limit "多路径数 paths（1–8，一般用 2–3）" "$V_paths" 8; [ "$L_VAL" = 0 ] || break; done
-        V_paths=$L_VAL
-        case "$V_tr" in faketcp) _td=2 ;; faketcp-auto) _td=3 ;; *) _td=1 ;; esac
+        ask_limit "下载限速" "$_d1" 10000; N_down=$L_VAL
+        ask_limit "上传限速" "$_d2" 10000; N_up=$L_VAL
+        ask_limit "每秒最多新建连接数（家用建议 50–200）" "$_d3" 10000; N_conn=$L_VAL
+        while :; do ask_limit "多路径数 paths（1–8，一般用 2–3）" "$_d4" 8; [ "$L_VAL" = 0 ] || break; done
+        N_paths=$L_VAL
         info "传输方式：1 UDP（默认）  2 TCP 伪装（运营商限制 UDP 时用）  3 自动选择。2 和 3 需要 VPS 先执行 mb --tsubasa transport auto"
-        while :; do ask_limit "传输方式" "$_td" 3; [ "$L_VAL" = 0 ] || break; done
-        case "$L_VAL" in 2) V_tr=faketcp ;; 3) V_tr=faketcp-auto ;; *) V_tr=udp ;; esac
+        while :; do ask_limit "传输方式" "$_d5" 3; [ "$L_VAL" = 0 ] || break; done
+        case "$L_VAL" in 1) N_tr=udp ;; 2) N_tr=faketcp ;; 3) N_tr=faketcp-auto ;; esac
     fi
     for _kv in "$@"; do
+        case "$_kv" in *=) err "$_kv 缺少数值"; return 1 ;; esac
         case "$_kv" in
-            off) V_down=0; V_up=0; V_conn=0 ;;
-            down=*) V_down=${_kv#*=} ;; up=*) V_up=${_kv#*=} ;; conn=*) V_conn=${_kv#*=} ;; paths=*) V_paths=${_kv#*=} ;;
-            transport=udp) V_tr=udp ;; transport=tcp) V_tr=faketcp ;; transport=auto) V_tr=faketcp-auto ;;
+            off) N_down=0; N_up=0; N_conn=0 ;;
+            down=*) N_down=${_kv#*=} ;; up=*) N_up=${_kv#*=} ;; conn=*) N_conn=${_kv#*=} ;; paths=*) N_paths=${_kv#*=} ;;
+            transport=udp) N_tr=udp ;; transport=tcp) N_tr=faketcp ;; transport=auto) N_tr=faketcp-auto ;;
             *) err "不认识的参数 $_kv，可用 down= up= conn= paths= transport=udp|tcp|auto 或 off"; return 1 ;;
         esac
     done
-    is_limit "$V_down" 10000 && is_limit "$V_up" 10000 && is_limit "$V_conn" 10000 && is_limit "$V_paths" 8 && [ "$V_paths" != 0 ] || {
+    is_limit "${N_down:-0}" 10000 && is_limit "${N_up:-0}" 10000 && is_limit "${N_conn:-0}" 10000 && is_limit "${N_paths:-1}" 8 && [ "$N_paths" != 0 ] || {
         err "数值无效：速度和连接数为 0–10000 的整数，paths 为 1–8"; return 1; }
-    [ "$V_down$V_conn" = 00 ] || has nft || { err "系统没有 nft（OpenWrt 22.03 起自带），只能设置上传限速和 paths"; return 1; }
+    [ "${N_down:-0}${N_conn:-0}" = 00 ] || has nft || { err "系统没有 nft（OpenWrt 22.03 起自带），只能设置上传限速和 paths"; return 1; }
     _ret=0
     for _id in $_ids; do
         use_node "$_id"
-        _otr=$(setting transport udp)
-        if [ "$V_tr" = udp ]; then set_setting transport ""; else set_setting transport "$V_tr"; fi
-        set_setting down "$V_down"; set_setting up "$V_up"; set_setting conn "$V_conn"
-        [ "$V_paths" = "$(sed -n 's/^paths = //p' "$CONF")" ] || set_setting paths "$V_paths"
+        _otr=$(setting transport udp); _ntr=${N_tr:-$_otr}
+        [ -z "$N_tr" ] || if [ "$N_tr" = udp ]; then set_setting transport ""; else set_setting transport "$N_tr"; fi
+        [ -z "$N_down" ] || set_setting down "$N_down"
+        [ -z "$N_up" ] || set_setting up "$N_up"
+        [ -z "$N_conn" ] || set_setting conn "$N_conn"
+        [ -z "$N_paths" ] || [ "$N_paths" = "$(conf_paths)" ] || set_setting paths "$N_paths"
         _old_conf=$(cat "$CONF"); tune_conf "$CONF" || return 1
         # 上传限速和 paths 写在配置里，改动后要重启该节点。下载和连接限制立即生效
         if [ "$_old_conf" != "$(cat "$CONF")" ] && [ ! -f "$ETC/stopped" ] && ! is_off; then
             info "正在重启节点「$NODE」"
-            if [ "$_otr" != "$V_tr" ]; then apply_transport "$_otr" || _ret=1
+            if [ "$_otr" != "$_ntr" ]; then apply_transport "$_otr" || _ret=1
             else restart_node; sleep 1; wait_listen || warn "节点「$NODE」没有就绪，请稍后查看状态"; fi
         fi
-        ok "「$NODE」$(limit_text)，paths $V_paths"
+        ok "「$NODE」$(limit_text)，paths $(conf_paths)"
     done
     apply_limits && return $_ret
+}
+
+do_paths() {  # [数量] [序号...|all]，默认全部节点
+    need_installed || return 1
+    _np="${1:-}"; [ $# = 0 ] || shift
+    if [ -z "$_np" ]; then
+        show_nodes
+        info "每条 path 是到 VPS 的一条 UDP 连接。一般用 2–4，线路不丢包时加多没有好处"
+        while :; do ask_limit "统一设为几条（1–8，回车取消）" "不变" 8; [ "$L_VAL" = 0 ] || break; done
+        _np=$L_VAL
+        [ -n "$_np" ] || { info "已取消"; return 0; }
+        if [ "$(node_count)" -gt 1 ]; then
+            printf '  用于哪些节点（序号，可多个，回车为全部）: ' >&2
+            read -r _ps || _ps=""
+            # shellcheck disable=SC2086
+            set -f; set -- $_ps; set +f
+        fi
+    fi
+    [ $# -gt 0 ] || set -- all
+    for _k in "$@"; do case "$_k" in all|a) ;; ''|*[!0-9]*) err "没有序号为 $_k 的节点"; return 1 ;; esac; done
+    do_limit "$@" "paths=$_np"
+}
+
+#── OpenClash 负载均衡组 ─────────────────────────────────────────────────────
+# $ETC/pools 每行一个组："site|conn 编号,编号,... 名称"。由内核的 load-balance 组实现，
+# 复用已有的节点进程，不增加常驻进程。编号是节点编号，不是显示序号。
+POOLS="$ETC/pools"
+
+pool_count() { if [ -f "$POOLS" ]; then grep -c . "$POOLS"; else echo 0; fi; }
+pool_kind() { if [ "$1" = site ]; then echo 按网站分担; else echo 按连接分担; fi; }
+
+pool_nodes() {  # 编号列表 命令...  只对启用的节点，按显示顺序
+    _pi=",$1,"; shift
+    for _pe in $(active_nodes); do case "$_pi" in *",$_pe,"*) ( use_node "$_pe"; "$@" ) ;; esac; done
+}
+
+pool_each() {  # 命令...  参数后面追加：类型 编号列表 名称。没有启用节点的组跳过：空组会变成直连
+    [ -f "$POOLS" ] || return 0
+    while read -r _pm _pl2 _pn; do
+        [ -n "$_pn" ] && [ -n "$(pool_nodes "$_pl2" node_name)" ] || continue
+        "$@" "$_pm" "$_pl2" "$_pn"
+    done <"$POOLS"
+}
+
+country_of() {  # 每行一个名称 -> 开头国旗对应的国家代码，没有国旗则为 -
+    LC_ALL=C awk 'BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i }
+        function letter(p) { return substr($0, p, 3) == sprintf("%c%c%c", 240, 159, 135) ? ord[substr($0, p + 3, 1)] - 101 : 0 }
+        { a = letter(1); b = letter(5); if (a > 64 && a < 91 && b > 64 && b < 91) printf "%c%c\n", a, b; else print "-" }'
+}
+
+pool_name() { printf "'%s', " "$3"; }
+
+pool_ruby() {
+    if [ "$1" = site ]; then _st=consistent-hashing; else _st=round-robin; fi
+    printf "{'name' => '%s', 'type' => 'load-balance', 'strategy' => '%s', 'use' => ['%s'], 'filter' => '^%s\$', 'url' => 'http://www.gstatic.com/generate_204', 'interval' => 300, 'empty-fallback' => 'REJECT'}, " \
+        "$3" "$_st" "$PROVIDER" "$(name_regex "$(pool_nodes "$2" node_name)")"
+}
+
+pool_drop() {  # 被删的编号 [补位的编号，改为 1]
+    [ -f "$POOLS" ] || return 0
+    awk -v gone="$1" -v move="${2:-}" '{
+        n = split($2, a, ","); o = ""
+        for (i = 1; i <= n; i++) if (a[i] != gone) o = o (o == "" ? "" : ",") (a[i] == move ? 1 : a[i])
+        if (o != "") { $2 = o; print } }' "$POOLS" >"$POOLS.new" && mv -f "$POOLS.new" "$POOLS"
+    [ -s "$POOLS" ] || rm -f "$POOLS"
+}
+
+pool_list() {
+    _pc=0
+    [ ! -f "$POOLS" ] || while read -r _pm _pl2 _pn; do
+        _pc=$((_pc + 1)); _pq=$(pool_nodes "$_pl2" quoted_name)
+        printf '  %s. %s   %s   %s\n' "$_pc" "$_pn" "$(pool_kind "$_pm")" "${_pq:-节点都已停用，暂不生效}" >&2
+    done <"$POOLS"
+}
+
+pool_apply() {
+    if ! oc_attached; then info "尚未接入 OpenClash，接入后生效：菜单 7，或 $NAME openclash"; return 0; fi
+    do_openclash "$(oc_group)"
+}
+
+pool_add() {  # 类型 序号...  [name=名称]
+    _pm="$1"; shift; _ids=""; _nm=""; _fl=""
+    for _k in "$@"; do
+        case "$_k" in name=*) _nm=${_k#*=}; continue ;; esac
+        if [ "$_k" = all ] || [ "$_k" = a ]; then _ids=$(active_nodes | tr '\n' ',' | sed 's/,$//'); continue; fi
+        _k2=$(node_at "$_k") || { err "没有序号为 $_k 的节点"; return 1; }
+        case ",$_ids," in *",$_k2,"*) ;; *) _ids="$_ids${_ids:+,}$_k2" ;; esac
+    done
+    [ "$(pool_nodes "$_ids" node_name | grep -c .)" -ge 2 ] || { err "至少要选两个启用的节点"; return 1; }
+    # 名称开头的国旗都相同时沿用
+    _fl=$(pool_nodes "$_ids" node_name | country_of | sort -u)
+    case "$_fl" in [A-Z][A-Z]) _fl=$(flag "$_fl") ;; *) _fl=""; warn "所选节点看起来不在同一个国家。网站可能看到不同国家的 IP，要求重新登录" ;; esac
+    _df="${_fl:+$_fl }Tsubasa $(if [ "$_pm" = site ]; then echo 均衡; else echo 聚合; fi)"
+    if [ -z "$_nm" ]; then printf '  组的名称 [%s]: ' "$_df" >&2; read -r _nm || _nm=""; fi
+    N=0; parse_name "${_nm:-$_df}" || return 1
+    if [ -f "$POOLS" ] && cut -d ' ' -f 3- "$POOLS" | grep -Fxq -- "$N_NAME"; then err "已有同名的组「$N_NAME」"; return 1; fi
+    printf '%s %s %s\n' "$_pm" "$_ids" "$N_NAME" >>"$POOLS" || return 1
+    ok "已添加「$N_NAME」：$(pool_kind "$_pm")，$(pool_nodes "$_ids" quoted_name)"
+    pool_apply
+}
+
+do_balance() {  # [list | add site|conn 序号... [name=] | del 序号]
+    need_installed || return 1
+    case "${1:-}" in
+        list) if [ "$(pool_count)" = 0 ]; then info "还没有负载均衡组"; else pool_list; fi; return 0 ;;
+        add)
+            shift; _k="${1:-}"; [ $# = 0 ] || shift
+            case "$_k" in site|conn) pool_add "$_k" "$@" ;; *) err "用法: $NAME balance add site|conn 序号... [name=名称]"; return 1 ;; esac
+            return ;;
+        del)
+            case "${2:-}" in ''|*[!0-9]*|0*) err "用法: $NAME balance del 序号"; return 1 ;; esac
+            [ "$2" -le "$(pool_count)" ] || { err "没有序号为 $2 的组"; return 1; }
+            _pn=$(sed -n "$2p" "$POOLS" | cut -d ' ' -f 3-)
+            sed -i "$2d" "$POOLS" || return 1; [ -s "$POOLS" ] || rm -f "$POOLS"
+            ok "已删除「$_pn」，节点不受影响"; pool_apply; return ;;
+        '') ;;
+        *) err "用法: $NAME balance [list | add site|conn 序号... | del 序号]"; return 1 ;;
+    esac
+    [ "$(node_count)" -gt 1 ] || { info "只有一个节点，不需要负载均衡"; return 0; }
+    info "把几个节点合成 OpenClash 里的一个选项，流量由它们分担"
+    if [ "$(pool_count)" != 0 ]; then
+        pool_list
+        printf '  1 新增  2 删除  回车返回: ' >&2; read -r _k || _k=""
+        case "$_k" in
+            1) ;;
+            2) printf '  删除第几个: ' >&2; read -r _k || _k=""; do_balance del "$_k"; return ;;
+            *) return 0 ;;
+        esac
+    fi
+    show_nodes
+    printf '  用哪些节点（序号，用空格隔开，建议选同一国家，回车取消）: ' >&2; read -r _ps || _ps=""
+    [ -n "$_ps" ] || { info "已取消"; return 0; }
+    info "1 按网站分担：同一网站固定走一台，适合日常使用。2 按连接分担：每条连接轮流走各台，多线程下载可叠加带宽，但网站会看到多个 IP"
+    printf '  选择 [1]: ' >&2; read -r _k || _k=""
+    case "${_k:-1}" in 1) _k=site ;; 2) _k=conn ;; *) err "无效选择"; return 1 ;; esac
+    # shellcheck disable=SC2086
+    set -f; set -- $_ps; set +f
+    pool_add "$_k" "$@"
 }
 
 #── OpenClash ────────────────────────────────────────────────────────────────
@@ -722,18 +871,28 @@ EOF
 
 oc_payload() { printf "{'name' => '%s', 'type' => 'socks5', 'server' => '127.0.0.1', 'port' => %s, 'udp' => true}, " "$NODE" "$(socks_port)"; }
 
+# 正则里把名称中的特殊字符写成 .，避免转义在各版本 OpenClash 中的差异
+name_regex() { printf '(?:%s)' "$(printf '%s\n' "$1" | sed 's/[][().*+?^{}|/]/./g' | tr '\n' '|' | sed 's/|$//')"; }
+
 oc_write_last() {  # 策略组
-    # 正则里把名称中的特殊字符写成 .，避免转义在各版本 OpenClash 中的差异
-    _rx="(?:$(each_active node_name | sed 's/[][().*+?^{}|/]/./g' | tr '\n' '|' | sed 's/|$//'))"
+    _rx=$(name_regex "$(each_active node_name)")
     _pl=$(each_active oc_payload); _pl=${_pl%, }
     if [ -n "$1" ]; then _cond="g['name'] == '$1'"; else _cond="g['type'] == 'select'"; fi
+    _pnm=$(pool_each pool_name); _pnm=${_pnm%, }; _prb=$(pool_each pool_ruby); _prb=${_prb%, }
+    # 负载均衡组：先去掉同名的组，再加到末尾，并写进选中的策略组
+    _pre=""; _add=""; _suf=""
+    if [ -n "$_pnm" ]; then
+        _pre=".reject{|g| g.is_a?(Hash) && [$_pnm].include?(g['name'])}"
+        _add="g['proxies'] = ((g['proxies'].is_a?(Array) ? g['proxies'] : []) - [$_pnm]) + [$_pnm]; "
+        _suf=" + [$_prb]"
+    fi
     printf '[Overwrite]\n'
     printf 'ruby_merge_hash "$CONFIG_FILE" "[%s]" "%s"\n' "'proxy-providers'" \
         "'$PROVIDER' => {'type' => 'inline', 'payload' => [$_pl]}"
     # 选中的组：追加到 use 末尾，组内有 filter 时放行本节点。
     # 其余组：include-all 会自动包含所有提供者，用 exclude-filter 排除，避免进入自动测速组。
     printf 'ruby_edit "$CONFIG_FILE" "[%s]" "%s"\n' "'proxy-groups'" \
-        "(Value['proxy-groups'] || []).map{|g| if g.is_a?(Hash) then if $_cond then g['use'] = (g['use'].is_a?(Array) ? g['use'] : []).reject{|x| x == '$PROVIDER'} + ['$PROVIDER']; if g['filter'].is_a?(String) && !g['filter'].empty? then g['filter'] = g['filter'] + '|^$_rx\$'; end; elsif g['include-all'] || g['include-all-providers'] then g['exclude-filter'] = (g['exclude-filter'].to_s.empty? ? '' : g['exclude-filter'].to_s + '|') + '^$_rx\$'; end; end; g}"
+        "(Value['proxy-groups'] || [])$_pre.map{|g| if g.is_a?(Hash) then if $_cond then ${_add}g['use'] = (g['use'].is_a?(Array) ? g['use'] : []).reject{|x| x == '$PROVIDER'} + ['$PROVIDER']; if g['filter'].is_a?(String) && !g['filter'].empty? then g['filter'] = g['filter'] + '|^$_rx\$'; end; elsif g['include-all'] || g['include-all-providers'] then g['exclude-filter'] = (g['exclude-filter'].to_s.empty? ? '' : g['exclude-filter'].to_s + '|') + '^$_rx\$'; end; end; g}$_suf"
 }
 
 oc_write_plain() {  # 策略组。内核不支持 inline 时的写法，会排在订阅节点之前
@@ -770,6 +929,7 @@ oc_attach() {  # 策略组
     if [ -n "$_g" ]; then ok "已接入 OpenClash：节点$(each_active quoted_name)加入策略组「$_g」"
     else ok "已接入 OpenClash：节点$(each_active quoted_name)加入所有手动选择（select）策略组"; fi
     [ "$_last" = yes ] || warn "OpenClash 内核缺失或版本较旧，节点可能排在订阅节点前面。更新内核后重新执行 $NAME openclash"
+    [ -z "$(pool_each pool_name)" ] || if [ "$_last" = yes ]; then ok "负载均衡组也已加入"; else warn "内核较旧，负载均衡组没有写入"; fi
 }
 
 do_openclash() {  # [策略组名]，不填则加入所有 select 组
@@ -1077,9 +1237,11 @@ do_del() {  # [序号]
         _e=$(printf '%s\n' "$_ord" | head -n 1); _nd=$(node_dir "$_e")
         mv -f "$_nd/settings" "$ETC/settings" && mv -f "$_nd/yamabiko.toml" "$ETC/yamabiko.toml" || return 1
         rm -f "$R/tmp/$NAME.state.$_e"; rmdir "$_nd" 2>/dev/null
+        pool_drop 1 "$_e"
         _ord=$(printf '%s\n' "$_ord" | sed "s/^$_e\$/1/")
     else
         rmdir "${CONF%/*}" 2>/dev/null
+        pool_drop "$N"
     fi
     save_order "$_ord"
     use_node 1
@@ -1384,8 +1546,12 @@ usage() {
   on | off [序号...]   启用或停用节点。停用的只保存，不运行，不占内存
   rename [序号] [名称] 修改节点名称，可带国旗（:us: 会换成 🇺🇸）
   order [新顺序]       调整节点顺序，如 order 3 1 2
-  limit [序号|all] [down=100 up=20 conn=100 paths=2 transport=udp|tcp|auto | off]
-                       按节点限速（Mbit/s）和限制每秒新建连接数，0 为不限
+  limit [序号...|all] [down=100 up=20 conn=100 paths=2 transport=udp|tcp|auto | off]
+                       按节点限速（Mbit/s）和限制每秒新建连接数，0 为不限。没写的项目不变
+  paths [数量] [序号...]
+                       统一设置多路径数（1–8），默认用于全部节点
+  balance [list | add site|conn 序号... [name=名称] | del 序号]
+                       把几个节点合成 OpenClash 里的负载均衡组：site 按网站，conn 按连接
   update [版本]        更新 yamabiko，默认最新版，失败自动换回；VPS 仍是旧协议时会拦住
   self-update          更新本脚本
   vps [show]           查看各 VPS 上的 Tsubasa 版本，并可选择升级
@@ -1479,13 +1645,14 @@ menu() {
         use_node 1
         menu_header
         cat >&2 <<'EOF'
-   1 添加节点 / 更换接入码          8 升级程序（脚本和 yamabiko）
-   2 修改名称                       9 重启 / 停止 / 启动
-   3 调整顺序                      10 查看日志
-   4 删除节点                      11 卸载
-   5 限速、限流与传输方式          12 启用 / 停用节点
-   6 测试所有节点                  13 查看 / 升级各 VPS 上的 Tsubasa
-   7 OpenClash 接入                 0 退出
+   1 添加节点 / 更换接入码          9 重启 / 停止 / 启动
+   2 修改名称                      10 查看日志
+   3 调整顺序                      11 卸载
+   4 删除节点                      12 启用 / 停用节点
+   5 限速、限流与传输方式          13 查看 / 升级各 VPS 上的 Tsubasa
+   6 测试所有节点                  14 统一设置多路径数 paths
+   7 OpenClash 接入                15 负载均衡 / 带宽叠加
+   8 升级程序（脚本和 yamabiko）    0 退出
 EOF
         printf '  请选择: ' >&2
         read -r _m || return 0
@@ -1506,6 +1673,8 @@ EOF
             11) ( do_uninstall ) ;;
             12) ( do_switch toggle ) ;;
             13) ( do_vps ) ;;
+            14) ( do_paths ) ;;
+            15) ( do_balance ) ;;
             0) return 0 ;;
             '') continue ;;
             *) err "无效选择" ;;
@@ -1528,6 +1697,8 @@ case "${1:-menu}" in
     on|off) need_root; sync_self; _c=$1; shift; do_switch "$_c" "$@" ;;
     limit) need_root; sync_self; shift; do_limit "$@" ;;
     limits) apply_limits ;;
+    paths) need_root; sync_self; shift; do_paths "$@" ;;
+    balance) need_root; sync_self; shift; do_balance "$@" ;;
     vps) need_root; sync_self; shift; do_vps "$@" ;;
     sync) need_root; sync_self ;;
     del) need_root; sync_self; do_del "${2:-}" ;;

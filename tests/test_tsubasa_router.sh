@@ -104,6 +104,21 @@ grep -qx 'socks-listen = "127.0.0.1:17892"' "$C2" && grep -q 'jp.example.org:248
 [ "$(grep -o "'name' => '[^']*'" "$OC_MOD" | tr '\n' ' ')" = "'name' => '🇭🇰 香港' 'name' => '🇯🇵 日本' " ] || die "both nodes, in order"
 grep -q "|^(?:🇭🇰 香港|🇯🇵 日本)\\$'" "$OC_MOD" && grep -qx "    - 'jp.example.org'" "$OC_MOD" || die "filter and fake-ip for both"
 
+# 负载均衡组：两个节点、名称、写进模块；新版 OpenClash 不处理转义，不能有反斜杠
+pool() { do_balance "$@" </dev/null 2>/dev/null; }
+pool add site 1 && die "a group of one node accepted"; pool add fast 1 2 && die "bad kind accepted"; pool add site 1 9 && die "missing node accepted"
+pool add site 1 2 "name=🇯🇵 日本" && die "a node's name accepted"
+pool add site 1 2 "name=:hk: 均衡" && pool add conn 1 2 && ! pool add conn 1 2 || die "add groups"
+[ "$(cat "$POOLS" | tr '\n' '|')" = "site 1,2 🇭🇰 均衡|conn 1,2 Tsubasa 聚合|" ] || die "groups file: $(cat "$POOLS")"
+line=$(grep '^ruby_edit' "$OC_MOD")
+case "$line" in *\\*) die "backslash in the module" ;; esac
+printf '%s' "$line" | grep -q "'name' => '🇭🇰 均衡', 'type' => 'load-balance', 'strategy' => 'consistent-hashing', 'use' => \['$PROVIDER'\], 'filter' => '^(?:🇭🇰 香港|🇯🇵 日本)\$'" || die "group in module"
+printf '%s' "$line" | grep -q "'strategy' => 'round-robin'.*'empty-fallback' => 'REJECT'" || die "round-robin group"
+[ "$(grep -c '^ruby_' "$OC_MOD")" = 2 ] || die "module lines"
+( use_node 2; set_setting off 1; printf 'site 2 X\n' >>"$POOLS"; oc_attach "" >/dev/null 2>&1; grep -q "'X'" "$OC_MOD" && die "a group without active nodes must be left out"; set_setting off 0 ) || exit 1
+pool del 3 && pool del 1 || die "delete"; pool_drop 1 2; [ "$(cat "$POOLS")" = "conn 1 Tsubasa 聚合" ] || die "ids after deleting node 1"
+pool del 1; [ ! -e "$POOLS" ] && ! grep -q load-balance "$OC_MOD" || die "last group removed"
+
 # 同一台 VPS 的新接入码只更新对应节点
 code3=$(echo "$code2" | sed 's/cccc,/cccd,/')
 ( stubs; printf '%s\ny\n\n\nn\n' "$code3" | do_install "" >/dev/null 2>&1 ) || die "update node"

@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.19`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.20`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -450,6 +450,21 @@ tsubasa-router install
 - 单条连接不会变快，带宽叠加只对多连接下载有效，总速度也不会超过家里的宽带。
 - Yamabiko 自带的 `by:site`、`by:connection` 和 `goes:last` 只能在网卡模式使用，本脚本用的是 SOCKS5 模式。
 
+**网站分流（v0.3.20 起）**
+
+菜单 `16` 或 `tsubasa-router site`，让指定网站固定走某个节点或均衡组，优先于 OpenClash 里的其他规则：
+
+```bash
+tsubasa-router site add 1 netflix example.com   # 走第 1 个节点
+tsubasa-router site add b1 ai                   # 走第 1 个均衡组
+tsubasa-router site list
+tsubasa-router site del 2
+```
+
+- 可填域名（包含子域名），或类型名：`netflix`、`youtube`、`openai`、`telegram`、`ai` 等，取自 OpenClash 的 GeoSite 数据。写入前会用内核确认类型存在。
+- 指定的节点不通时，这些网站就打不开，不会自动换到其他节点。要自动避开故障，请指向均衡组。
+- 节点停用后，对应规则暂时不写入，网站按 OpenClash 原来的规则走。
+
 **运营商限制 UDP 时：TCP 伪装**
 
 UDP 被限速时，隧道再优化也快不起来。可以让隧道套上 TCP 头（上游的 fake-TCP），仍然是流模式：
@@ -479,6 +494,7 @@ UDP 被限速时，隧道再优化也快不起来。可以让隧道套上 TCP �
 | `tsubasa-router self-update` | 更新脚本本身 |
 | `tsubasa-router paths [数量] [序号...]` | 统一设置多路径数，默认用于全部节点 |
 | `tsubasa-router balance [list\|add\|del]` | 管理负载均衡组 |
+| `tsubasa-router site [list\|add\|del]` | 管理网站分流 |
 | `tsubasa-router vps [show]` | 查看各 VPS 上的 Tsubasa 版本 |
 | `tsubasa-router vps upgrade [序号...\|all]` | 让 VPS 升级到最新版 |
 | `tsubasa-router status` / `test` / `logs` | 查看状态、测试隧道、查看日志 |
@@ -502,6 +518,22 @@ UDP 被限速时，隧道再优化也快不起来。可以让隧道套上 TCP �
 - 刷写固件后需要重新安装。`mb --tsubasa router` 可随时重新显示接入码。
 
 **FlClash**：v0.9.6 起内核由 mihomo 换成 Concord，同样不支持 Tsubasa。桌面版可按上文「使用 FlClash / Mihomo」用 Yamabiko 桥接，建议先执行 `mb --tsubasa client-add pc`，为电脑使用独立的 `clients/pc/yamabiko-socks.toml`。Yamabiko 官方没有安卓版，安卓手机请连接上述路由器，或使用经加固通道中转的普通节点。
+
+### 出站仅 IPv4
+
+VPS 有 IPv6 时，网站可能看到本机的 IPv6 地址。主菜单 `9 → 9` 或下面的命令，让整台 VPS 访问外部只走 IPv4：
+
+```bash
+mb --ipv4-out on        # 开启，重启后仍有效
+mb --ipv4-out status
+mb --ipv4-out off
+```
+
+- 对所有协议生效：Sing-box、Xray、Snell、Tsubasa，以及本机的其他程序。用 nftables 拒绝本机发起的 IPv6 连接，程序随即改用 IPv4。Sing-box 和 Snell 同时改为只解析 IPv4。
+- 从 IPv6 连进来的不受影响：SSH、节点入口、伪装站照常。
+- 只有 IPv6 的网站会打不开。没有可用 IPv4 出口的 VPS 会拒绝开启。
+- Realm、链式代理、加固通道里直接写明的 IPv6 上游自动放行。上游写的是域名且只有 IPv6 时，需要手动放行：`mb --ipv4-out allow <IPv6>`。
+- Docker 容器和 NAT 小鸡的转发流量不受影响。需要 nftables 与 `NET_ADMIN` 权限。
 
 ### NAT 机资源限制
 
@@ -729,6 +761,12 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.20
+
+- 新增「出站仅 IPv4」（`mb --ipv4-out on`，或主菜单 `9 → 9`）：整台 VPS 访问外部只走 IPv4，所有协议生效，IPv6 入站不受影响。
+- 路由器客户端：第 16 项「网站分流」，让指定网站或类型固定走某个节点或均衡组。
+- 运行 `bash tests/test_ipv4_out.sh` 可离线检查出站规则。
 
 ### v0.3.19
 

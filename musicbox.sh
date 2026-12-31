@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.19 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.20 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,10 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.20
+#    • 新增「出站仅 IPv4」：整台 VPS 访问外部只走 IPv4，所有协议生效，IPv6 入站不受影响（mb --ipv4-out on）
+#    • 路由器客户端：第 16 项网站分流，让指定网站或类型固定走某个节点或均衡组
 #
 #  v0.3.19
 #    • 路由器客户端：第 14 项统一设置所有节点的多路径数，第 15 项把几个节点合成 OpenClash 负载均衡组
@@ -155,7 +159,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.19"
+readonly VERSION="0.3.20"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router+ts-latest"
@@ -4908,6 +4912,227 @@ remove_tuning() {
         || _info "没有本脚本写入的配置"
 }
 
+#───────────────────────────────────────────────────────────────────────────────
+# 出站仅 IPv4：对整台 VPS 生效，与协议无关
+#   · 拦截本机主动发起的 IPv6 连接并立即拒绝，程序随即改用 IPv4
+#   · 从外面经 IPv6 连进来的不受影响（SSH、节点入口、伪装站）。TCP 只看首个 SYN，
+#     不依赖连接跟踪，开启时已有的 IPv6 SSH 不会断
+#   · 放行：DNS、DHCPv6、ICMPv6、内网地址，以及中转 / 链式 / 加固通道里写明的 IPv6 上游
+#   · 只作用于本机程序。Docker、NAT 小鸡等转发流量走 forward，不受影响
+#───────────────────────────────────────────────────────────────────────────────
+readonly V4OUT_SVC="musicbox-ipv4-out"
+readonly V4OUT_TABLE="musicbox_ipv4_out"
+readonly V4OUT_DIR="${MUSICBOX_TEST_V4OUT_DIR:-/opt/musicbox-ipv4-out}"
+readonly V4OUT_BIN="$V4OUT_DIR/run.sh"
+readonly V4OUT_ALLOW="$V4OUT_DIR/allow"
+readonly V4OUT_PREV="$V4OUT_DIR/previous"     # 开启前 Sing-box 的直连策略
+readonly V4OUT_MARK="# Managed by musicbox: ipv4-out"
+
+_v4out_on() { [[ -f "$V4OUT_BIN" ]] && grep -Fxq "$V4OUT_MARK" "$V4OUT_BIN"; }
+_v4out_loaded() { nft list table inet "$V4OUT_TABLE" >/dev/null 2>&1; }
+
+_v4out_unit() {
+    if [[ "$DISTRO" == alpine ]]; then printf '%s/%s\n' "${MUSICBOX_TEST_INIT_DIR:-/etc/init.d}" "$V4OUT_SVC"
+    else printf '%s/%s.service\n' "$SYSTEMD_DIR" "$V4OUT_SVC"; fi
+}
+
+_v4out_script() {
+    printf '#!/bin/bash\n%s\nT=%q\nALLOW=%q\nSB=%q\nREALM=%q\nTSL=%q\nTS=%q\nCFG=%q\n' \
+        "$V4OUT_MARK" "$V4OUT_TABLE" "$V4OUT_ALLOW" "$SB_CONFIG" "$REALM_CONF" "$TSL_HOME" "$TS_CONF" "$CFG"
+    cat <<'EOF'
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# 配置里写明的 IPv6 上游，拦掉就等于断掉中转
+upstreams() {
+    [[ ! -f "$ALLOW" ]] || cat "$ALLOW"
+    [[ ! -f "$SB" ]] || jq -r '(.outbounds[]?.server // empty), (.endpoints[]?.peers[]?.address // empty)' "$SB" 2>/dev/null
+    [[ ! -f "$REALM" ]] || grep -E '^[[:space:]]*(remote|extra_remotes)[[:space:]]*=' "$REALM" | grep -oE '\[[0-9A-Fa-f:]+\]:[0-9]+' | sed 's/^\[//; s/\]:.*//'
+    grep -hE '^(server|exits)[[:space:]]*=' "$TSL"/links/*/client.toml 2>/dev/null | grep -oE '\[[0-9A-Fa-f:]+\]:[0-9]+' | sed 's/^\[//; s/\]:.*//'
+}
+
+# 本机 UDP 服务的监听端口。这些端口发出的包是在回应客户端，不能只靠连接跟踪判断
+udp_ports() {
+    {
+        [[ ! -f "$SB" ]] || jq -r '.inbounds[]?.listen_port // empty' "$SB" 2>/dev/null
+        sed -n 's/^listen = ":\([0-9-]*\)"$/\1/p' "$TS" "$TSL/server.toml" 2>/dev/null
+        sed -n 's/^listen *=.*:\([0-9][0-9]*\)"* *$/\1/p' "$REALM" "$CFG"/snell*.conf 2>/dev/null
+    } | grep -E '^[0-9]{1,5}(-[0-9]{1,5})?$' | sort -u
+}
+
+rules() {
+    local x
+    printf 'table inet %s {}\ndelete table inet %s\ntable inet %s {\n  chain output {\n' "$T" "$T" "$T"
+    printf '    type filter hook output priority 10; policy accept;\n'
+    printf '    meta nfproto != ipv6 accept\n    oifname "lo" accept\n'
+    printf '    ip6 daddr { ::1, fe80::/10, fc00::/7, ff00::/8, 64:ff9b::/96 } accept\n'
+    while IFS= read -r x; do printf '    udp sport %s accept\n' "$x"; done < <(udp_ports)
+    [[ -z "$1" ]] || while IFS= read -r x; do printf '    ip6 daddr %s accept comment "upstream"\n' "$x"; done < <(
+        upstreams | tr 'A-F' 'a-f' | grep -E '^[0-9a-f:]*:[0-9a-f:]*(/[0-9]{1,3})?$' | sort -u)
+    printf '    tcp dport != 53 tcp flags & (syn | ack) == syn counter reject with tcp reset\n'
+    printf '    udp dport != { 53, 547 } ct state new counter reject with icmpv6 type port-unreachable\n  }\n}\n'
+}
+
+case "${1:-}" in
+    start|reload)
+        rules with | nft -f - && exit 0
+        echo "例外地址有误，已忽略全部例外" >&2
+        rules "" | nft -f - ;;
+    stop) nft delete table inet "$T" 2>/dev/null; exit 0 ;;
+    print) rules with ;;
+    *) exit 2 ;;
+esac
+EOF
+}
+
+_v4out_unit_text() {
+    if [[ "$DISTRO" == alpine ]]; then
+        cat <<EOF
+#!/sbin/openrc-run
+$V4OUT_MARK
+description="MusicBox: outbound IPv4 only"
+extra_started_commands="reload"
+depend() {
+    after firewall nftables
+}
+start() { ebegin "IPv4-only outbound"; /bin/bash $V4OUT_BIN start; eend \$?; }
+stop() { ebegin "Removing IPv4-only outbound"; /bin/bash $V4OUT_BIN stop; eend \$?; }
+reload() { /bin/bash $V4OUT_BIN reload; }
+EOF
+    else
+        cat <<EOF
+$V4OUT_MARK
+[Unit]
+Description=MusicBox outbound IPv4 only
+After=nftables.service ufw.service firewalld.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash $V4OUT_BIN start
+ExecReload=/bin/bash $V4OUT_BIN reload
+ExecStop=/bin/bash $V4OUT_BIN stop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    fi
+}
+
+# 中转、链式节点等配置变化后，重新读取 IPv6 上游
+_v4out_sync() { ! _v4out_on || /bin/bash "$V4OUT_BIN" reload >/dev/null 2>&1 || :; }
+
+# Sing-box 和 Snell 自己也改为只解析 IPv4：UDP 被拒绝后程序不会自动换 IPv4
+_v4out_apps() {  # on|off
+    local cur proto s
+    if [[ -f "$DB_FILE" ]]; then
+        cur=$(db_get_direct_ip_version)
+        if [[ "$1" == on ]]; then
+            if [[ "$cur" != ipv4_only ]]; then
+                printf '%s\n' "$cur" >"$V4OUT_PREV"
+                db_set_direct_ip_version ipv4_only && reload_config || return 1
+            fi
+        elif [[ -s "$V4OUT_PREV" && "$cur" == ipv4_only ]]; then
+            db_set_direct_ip_version "$(cat "$V4OUT_PREV")" && reload_config || return 1
+        fi
+    fi
+    for proto in $(get_snell_protocols 2>/dev/null); do
+        gen_snell_conf "$proto"
+        s="vless-$proto"; [[ "$proto" != *-shadowtls ]] || s+="-backend"
+        ! svc status "$s" >/dev/null 2>&1 || svc restart "$s" >/dev/null 2>&1 || _warn "$s 重启失败"
+    done
+    return 0
+}
+
+_v4out_exit() {  # 4|6|"" -> 出口 IP
+    local u r
+    for u in https://api64.ipify.org https://ip.sb https://ifconfig.me; do
+        r=$(curl ${1:+-"$1"} -sf --noproxy '*' --connect-timeout 4 -m 8 "$u" 2>/dev/null | tr -d '[:space:]')
+        [[ "$r" =~ ^[0-9A-Fa-f.:]+$ ]] && { printf '%s\n' "$r"; return 0; }
+    done
+    return 1
+}
+
+_v4out_enable() {
+    local unit v4 now bad
+    if _v4out_on && _v4out_loaded; then _info "已经开启"; return 0; fi
+    ip -4 route show default 2>/dev/null | grep -q . && v4=$(_v4out_exit 4) || {
+        _err "本机没有可用的 IPv4 出口，开启后会无法访问外网，已取消"; return 1; }
+    _install_nft && nft list tables >/dev/null 2>&1 || { _err "无法使用 nftables，容器可能没有 NET_ADMIN 权限"; return 1; }
+    unit=$(_v4out_unit)
+    if [[ -e "$unit" ]] && ! grep -Fxq "$V4OUT_MARK" "$unit"; then _err "$unit 不是本脚本创建的，拒绝覆盖"; return 1; fi
+    if [[ -f "$DB_FILE" ]]; then
+        bad=$(db_routing_rules 2>/dev/null | jq '[.[] | select(.ip_version == "ipv6_only" or ((.outbound // "") | test("^bind:.*:")))] | length' 2>/dev/null)
+        if [[ "${bad:-0}" != 0 ]]; then
+            _warn "有 $bad 条分流规则指定走本机 IPv6，开启后这些规则会连不上"
+            _ask_yes "仍然开启?" || return 1
+        fi
+    fi
+    install -d -m 700 "$V4OUT_DIR" && _v4out_script >"$V4OUT_DIR/new" && _atomic_install_file "$V4OUT_DIR/new" "$V4OUT_BIN" 700 &&
+        _v4out_unit_text >"$V4OUT_DIR/new" && _atomic_install_file "$V4OUT_DIR/new" "$unit" "$([[ "$DISTRO" == alpine ]] && echo 755 || echo 644)" || {
+        _v4out_remove; _err "写入失败"; return 1; }
+    rm -f "$V4OUT_DIR/new"
+    [[ "$DISTRO" == alpine ]] || systemctl daemon-reload
+    if ! svc enable "$V4OUT_SVC" >/dev/null 2>&1 || ! svc restart "$V4OUT_SVC" >/dev/null 2>&1 || ! _v4out_loaded; then
+        _v4out_remove; _err "防火墙规则未能生效，已还原"; return 1
+    fi
+    now=$(_v4out_exit "")
+    if [[ -z "$now" || "$now" == *:* ]]; then
+        _v4out_remove; _err "开启后出口检查没有通过（${now:-无法访问外网}），已还原"; return 1
+    fi
+    _v4out_apps on || _warn "Sing-box 配置没有更新，防火墙规则仍然有效"
+    _ok "本机所有出站连接只走 IPv4，出口 $now。从 IPv6 连入的节点和 SSH 不受影响"
+}
+
+_v4out_remove() {
+    local unit; unit=$(_v4out_unit)
+    if [[ -f "$unit" ]] && grep -Fxq "$V4OUT_MARK" "$unit"; then
+        svc stop "$V4OUT_SVC" >/dev/null 2>&1; svc disable "$V4OUT_SVC" >/dev/null 2>&1
+        rm -f "$unit"
+        [[ "$DISTRO" == alpine ]] || systemctl daemon-reload >/dev/null 2>&1
+    fi
+    nft delete table inet "$V4OUT_TABLE" >/dev/null 2>&1
+    rm -f "$V4OUT_BIN"
+}
+
+_v4out_disable() {
+    _v4out_on || { _info "未开启"; return 0; }
+    _v4out_remove
+    _v4out_apps off || _warn "Sing-box 的直连策略没有还原，可在「分流管理」里修改"
+    rm -f "$V4OUT_PREV"
+    _ok "已关闭，出站恢复为 IPv4 / IPv6 都可用"
+}
+
+_v4out_except() {  # allow|deny IPv6
+    local ip="${2,,}"
+    [[ "$ip" =~ ^[0-9a-f:]*:[0-9a-f:]*(/[0-9]{1,3})?$ ]] && check_cmd nft &&
+        printf 'table inet mb_check {\n chain c {\n ip6 daddr %s accept\n }\n}\n' "$ip" | nft -c -f - >/dev/null 2>&1 || {
+        _err "请填写 IPv6 地址或网段"; return 1; }
+    install -d -m 700 "$V4OUT_DIR"; touch "$V4OUT_ALLOW"
+    if [[ "$1" == allow ]]; then grep -Fxq "$ip" "$V4OUT_ALLOW" || printf '%s\n' "$ip" >>"$V4OUT_ALLOW"
+    else sed -i "\\#^$ip\$#d" "$V4OUT_ALLOW"; fi
+    _v4out_sync; _ok "例外地址：$(paste -sd' ' "$V4OUT_ALLOW" | sed 's/^$/无/')"
+}
+
+_v4out_status() {
+    if ! _v4out_on; then _info "出站仅 IPv4：未开启"
+    elif ! _v4out_loaded; then _err "已开启，但防火墙规则不在（可能被其他防火墙清空）。重新开启：mb --ipv4-out on"
+    else
+        _ok "出站仅 IPv4：已开启"
+        _info "放行的 IPv6 上游：$(/bin/bash "$V4OUT_BIN" print | sed -n 's/^    ip6 daddr \(.*\) accept comment "upstream"$/\1/p' | paste -sd' ' | grep . || echo 无)"
+    fi
+    _info "当前出口：$(_v4out_exit "" || echo 查询失败)"
+}
+
+ipv4_out() {  # on|off|status|allow|deny
+    case "${1:-status}" in
+        on) _v4out_enable ;;
+        off) _v4out_disable ;;
+        status) _v4out_status ;;
+        allow|deny) _v4out_except "$1" "${2:-}" ;;
+        *) _err "用法: mb --ipv4-out [on | off | status | allow <IPv6> | deny <IPv6>]"; return 1 ;;
+    esac
+}
+
 network_tuning_menu() {
     while true; do
         _header
@@ -4927,6 +5152,7 @@ network_tuning_menu() {
         _item "6" "优化系统内核参数 ${D}(文件句柄 / inotify / swappiness / panic 自动重启)${NC}"
         _item "7" "移除系统内核参数优化"
         _item "8" "BBRv3 内核 ${D}(XanMod 安装 / 更新 / 卸载)${NC}"
+        _item "9" "出站仅 IPv4 ${D}(网站只看到本机 IPv4；IPv6 入站照常)${NC} $(_v4out_on && echo "${G}已开启${NC}" || echo "${D}未开启${NC}")"
         _item "0" "返回"
         _line
         local ch; read -rp "  请选择: " ch
@@ -4946,6 +5172,10 @@ network_tuning_menu() {
             6) apply_system_kernel_params; _pause ;;
             7) remove_system_kernel_params; _pause ;;
             8) xanmod_menu; _pause ;;
+            9)
+                if _v4out_on; then _v4out_status; ! _ask_yes "关闭，恢复 IPv4 / IPv6 都可用?" || _v4out_disable
+                else _v4out_enable; fi
+                _pause ;;
             0) return ;;
             *) _err "无效选择"; sleep 1 ;;
         esac
@@ -7442,14 +7672,14 @@ gen_snell_conf() {  # proto
             printf 'dns-ip-preference = %s\n' "$pref"
             # v6 仍保留 ipv6 开关（rc2 起 ipv6=false 时对 IPv6 目标给出明确报错），显式写出，
             # 避免默认值随版本变化；用户显式选了 IPv6 偏好则尊重其选择。
-            if _has_ipv6_network || [[ "$pref" == "prefer-ipv6" || "$pref" == "ipv6-only" ]]; then
+            if ! _v4out_on && { _has_ipv6_network || [[ "$pref" == "prefer-ipv6" || "$pref" == "ipv6-only" ]]; }; then
                 printf 'ipv6 = true\n'
             else
                 printf 'ipv6 = false\n'
             fi
         else
             [[ "$version" != "4" ]] && printf 'version = %s\n' "$version"
-            if _has_ipv6; then printf 'ipv6 = true\n'; else printf 'ipv6 = false\n'; fi
+            if _has_ipv6 && ! _v4out_on; then printf 'ipv6 = true\n'; else printf 'ipv6 = false\n'; fi
             printf 'obfs = off\n'
         fi
     } >"$conf"
@@ -7628,6 +7858,7 @@ reload_config() {
     gen_hop_nat_script
     if generate_singbox_config; then
         create_singbox_service || { _err "写入 Sing-box 服务失败"; return 1; }
+        _v4out_sync
         if svc status "$SB_SVC" >/dev/null 2>&1; then
             if ! svc restart "$SB_SVC" >/dev/null 2>&1; then
                 _err "Sing-box 重启失败，请检查运行状态与日志"; return 1
@@ -14393,6 +14624,7 @@ realm_start_service() {
     (( $(_realm_rule_count) > 0 )) || { _warn "请先添加至少一条转发规则"; return 1; }
     create_realm_service || return 1
     svc enable "$REALM_SVC" >/dev/null 2>&1 || true
+    _v4out_sync
     if svc status "$REALM_SVC" >/dev/null 2>&1; then
         svc restart "$REALM_SVC" >/dev/null 2>&1
     else
@@ -14423,6 +14655,7 @@ realm_restart_service() {
     (( $(_realm_rule_count) > 0 )) || { _warn "没有转发规则，不启动服务"; return 1; }
     create_realm_service || return 1
     svc enable "$REALM_SVC" >/dev/null 2>&1 || true
+    _v4out_sync
     svc restart "$REALM_SVC" >/dev/null 2>&1 || svc start "$REALM_SVC" >/dev/null 2>&1
     sleep 1
     if svc status "$REALM_SVC" >/dev/null 2>&1; then
@@ -15613,6 +15846,7 @@ _ts_reset_limit() { [[ "$DISTRO" == alpine ]] || systemctl reset-failed "$1" >/d
 _ts_start() {
     local attempt
     _ts_reset_limit "$TS_SVC"
+    _v4out_sync
     svc "$1" "$TS_SVC" || return 1
     for attempt in {1..12}; do
         sleep 1
@@ -16571,6 +16805,7 @@ _tsl_healthy() {  # 服务名 网卡 [首端口]
 _tsl_start() {  # start|restart 服务名 网卡 [首端口]
     local attempt
     _ts_reset_limit "$2"
+    _v4out_sync
     svc "$1" "$2" || return 1
     for attempt in {1..12}; do
         sleep 1
@@ -17044,6 +17279,8 @@ do_uninstall() {
     if _udp_limit_saved >/dev/null; then
         set_udp_limit 0 0 || return 1
     fi
+    ! _v4out_on || _v4out_remove
+    rm -rf -- "$V4OUT_DIR"
     _info "停止 musicbox 服务..."
     stop_services
     [[ -x "$REALM_BIN" || -f "$REALM_CONF" ]] && realm_uninstall true
@@ -19330,6 +19567,8 @@ case "${1:-}" in
         check_root; init_db; show_firewall_footprint; exit 0 ;;
     --cert-fix)
         check_root; init_db; cert_adopt; cert_ensure_autorenew; exit $? ;;
+    --ipv4-out)
+        check_root; init_db; ipv4_out "${2:-status}" "${3:-}"; exit $? ;;
     --cert-status)
         check_root; init_db; cert_selfheal; show_cert_status; cert_show_renew_task; exit 0 ;;
     --tsubasa)
@@ -19395,6 +19634,7 @@ case "${1:-}" in
   --udp-limit [接收Mbps 发送Mbps [--realm|--no-realm] | 0]
                     查看、设置或关闭 Alpine 上的 UDP 端口限速，可纳入 Realm 转发
   --cert-check      检查证书剩余天数，不足 20 天时自动续期（用于定时任务）
+  --ipv4-out [on|off|status|allow <IPv6>|deny <IPv6>]  整台 VPS 访问外部只走 IPv4
   --cert-status     显示证书状态与各协议 SNI
   --firewall-status 审计脚本写入了哪些防火墙规则
   --cert-fix        重新识别现有证书并补齐自动续期链路（恢复备份后用）

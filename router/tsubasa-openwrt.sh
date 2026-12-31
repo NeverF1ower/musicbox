@@ -17,7 +17,7 @@
 #    不在公网线路上丢包，因此不会增加重传。上传限速用 yamabiko 自己的 max-rate
 #═══════════════════════════════════════════════════════════════════════════════
 
-SCRIPT_VER="0.3.19"
+SCRIPT_VER="0.3.20"
 END_MARK="# END tsubasa-openwrt.sh"      # 最后一行，用来确认下载完整
 SCRIPT_URL="https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh"
 
@@ -808,6 +808,11 @@ do_balance() {  # [list | add site|conn 序号... [name=] | del 序号]
             [ "$2" -le "$(pool_count)" ] || { err "没有序号为 $2 的组"; return 1; }
             _pn=$(sed -n "$2p" "$POOLS" | cut -d ' ' -f 3-)
             sed -i "$2d" "$POOLS" || return 1; [ -s "$POOLS" ] || rm -f "$POOLS"
+            if [ -f "$ROUTES" ] && awk -v t="pool:$_pn" '{ x = $0; sub(/^[^ ]* [^ ]* /, "", x); if (x == t) f = 1 } END { exit !f }' "$ROUTES"; then
+                awk -v t="pool:$_pn" '{ x = $0; sub(/^[^ ]* [^ ]* /, "", x); if (x != t) print }' "$ROUTES" >"$ROUTES.new" && mv -f "$ROUTES.new" "$ROUTES"
+                [ -s "$ROUTES" ] || rm -f "$ROUTES"
+                info "指向这个组的网站分流也已删除"
+            fi
             ok "已删除「$_pn」，节点不受影响"; pool_apply; return ;;
         '') ;;
         *) err "用法: $NAME balance [list | add site|conn 序号... | del 序号]"; return 1 ;;
@@ -834,6 +839,150 @@ do_balance() {  # [list | add site|conn 序号... [name=] | del 序号]
     pool_add "$_k" "$@"
 }
 
+#── 网站分流 ─────────────────────────────────────────────────────────────────
+# $ETC/routes 每行一条："domain|geo 值 node:编号|pool:组名"。规则放在最前面。
+# 规则不能直接指向提供者里的节点，每个用到的节点各建一个隐藏的策略组。
+ROUTES="$ETC/routes"
+GEO_NAMES="netflix disney hbo primevideo youtube spotify tiktok openai anthropic category-ai-chat-!cn google telegram twitter facebook instagram github steam paypal"
+
+route_count() { if [ -f "$ROUTES" ]; then grep -c . "$ROUTES"; else echo 0; fi; }
+
+route_target() {  # 目标 -> 规则里写的策略组名。节点停用或组不存在时失败，该条规则不写入
+    case "$1" in
+        node:*) active_nodes | grep -Fxq "${1#node:}" && ( use_node "${1#node:}"; printf '%s 分流 %s\n' "$PROVIDER" "$NODE" ) ;;
+        pool:*) pool_each pool_plain | grep -Fxe "${1#pool:}" ;;
+    esac
+}
+
+pool_plain() { printf '%s\n' "$3"; }
+
+route_label() {  # 目标 -> 显示名称
+    case "$1" in
+        node:*) ( use_node "${1#node:}"; printf '节点「%s」' "$NODE"; ! is_off || printf '（已停用，暂不生效）' ) ;;
+        pool:*) printf '均衡组「%s」' "${1#pool:}"; route_target "$1" >/dev/null || printf '（没有启用的节点，暂不生效）' ;;
+    esac
+}
+
+route_rules() {
+    [ -f "$ROUTES" ] || return 0
+    while read -r _rk _rv _rt; do
+        _rg=$(route_target "$_rt") || continue
+        if [ "$_rk" = geo ]; then _rk=GEOSITE; else _rk=DOMAIN-SUFFIX; fi
+        printf "'%s,%s,%s', " "$_rk" "$_rv" "$_rg"
+    done <"$ROUTES"
+}
+
+route_groups() {  # 每个用到的节点一个策略组
+    [ -f "$ROUTES" ] || return 0
+    sed -n 's/^[a-z]* [^ ]* node:\([0-9]*\)$/\1/p' "$ROUTES" | sort -un | while read -r _re; do
+        _rg=$(route_target "node:$_re") || continue
+        printf "{'name' => '%s', 'type' => 'select', 'use' => ['%s'], 'filter' => '^%s\$', 'hidden' => true, 'empty-fallback' => 'REJECT'}, " \
+            "$_rg" "$PROVIDER" "$(use_node "$_re"; name_regex "$NODE")"
+    done
+}
+
+route_drop() {  # 被删的节点编号 [补位的编号，改为 1]
+    [ -f "$ROUTES" ] || return 0
+    awk -v gone="node:$1" -v move="node:${2:-}" '$3 == gone { next } $3 == move { $3 = "node:1" } { print }' "$ROUTES" >"$ROUTES.new" && mv -f "$ROUTES.new" "$ROUTES"
+    [ -s "$ROUTES" ] || rm -f "$ROUTES"
+}
+
+route_list() {
+    _rc=0
+    [ ! -f "$ROUTES" ] || while read -r _rk _rv _rt; do
+        _rc=$((_rc + 1)); if [ "$_rk" = geo ]; then _rk="类型"; else _rk="网站"; fi
+        printf '  %s. %s %s → %s\n' "$_rc" "$_rk" "$_rv" "$(route_label "$_rt")" >&2
+    done <"$ROUTES"
+}
+
+geo_ok() {  # 用内核确认分类存在。写入不存在的分类会让 OpenClash 整份配置加载失败
+    _gf=""; for _k3 in GeoSite.dat geosite.dat; do [ ! -s "$R/etc/openclash/$_k3" ] || { _gf="$R/etc/openclash/$_k3"; break; }; done
+    [ -n "$_gf" ] || { err "找不到 OpenClash 的 GeoSite 数据，请先在 OpenClash 里更新 GeoSite 数据库，或改填网站域名"; return 1; }
+    _core=$(oc_core) || { err "找不到 OpenClash 内核"; return 1; }
+    _d=$(mktemp -d "$R/tmp/$NAME.XXXXXX") || return 1
+    ln -s "$_gf" "$_d/GeoSite.dat"; printf "rules: ['GEOSITE,%s,DIRECT', 'MATCH,DIRECT']\n" "$1" >"$_d/config.yaml"
+    _wait=""; ! has timeout || _wait="timeout 30"
+    $_wait "$_core" -t -d "$_d" -f "$_d/config.yaml" >/dev/null 2>&1; _rc=$?
+    rm -rf "$_d"
+    [ "$_rc" = 0 ] || err "OpenClash 的分类数据里没有「$1」，请改填网站域名"
+    return $_rc
+}
+
+route_spec() {  # 输入 -> "domain|geo 值"
+    _sp=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's#^[a-z]*://##; s#[/?].*##; s#:[0-9]*$##; s#^\*\.##; s#^www\.##; s#^\.##')
+    case "$_sp" in
+        ai) _sp='category-ai-chat-!cn' ;; chatgpt) _sp=openai ;; claude) _sp=anthropic ;; x) _sp=twitter ;;
+    esac
+    if printf '%s\n' "$_sp" | grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'; then printf 'domain %s\n' "$_sp"
+    elif printf '%s\n' "$_sp" | grep -Eq '^[a-z][a-z0-9!@-]{0,40}$'; then geo_ok "$_sp" && printf 'geo %s\n' "$_sp"
+    else err "不认识「$1」。请填域名（如 example.com）或类型名（如 netflix）"; return 1; fi
+}
+
+route_add() {  # 目标(序号 或 b序号) 网站...
+    _tg="$1"; shift
+    case "$_tg" in
+        b[1-9]|b[1-9][0-9])
+            _pn=$(sed -n "${_tg#b}p" "$POOLS" 2>/dev/null | cut -d ' ' -f 3-)
+            [ -n "$_pn" ] || { err "没有第 ${_tg#b} 个均衡组"; return 1; }
+            _to="pool:$_pn" ;;
+        *) _k2=$(node_at "$_tg") || { err "没有序号为 $_tg 的节点"; return 1; }; _to="node:$_k2" ;;
+    esac
+    [ $# -gt 0 ] || { err "请填写网站域名或类型"; return 1; }
+    : >"$ROUTES.add"
+    for _k in "$@"; do
+        _sp=$(route_spec "$_k") || { rm -f "$ROUTES.add"; return 1; }
+        grep -Fxq "$_sp" "$ROUTES.add" || printf '%s\n' "$_sp" >>"$ROUTES.add"
+    done
+    # 同一网站只保留最新的一条
+    { [ ! -f "$ROUTES" ] || awk 'NR == FNR { n[$1 " " $2]; next } !(($1 " " $2) in n)' "$ROUTES.add" "$ROUTES"
+      while read -r _sp; do printf '%s %s\n' "$_sp" "$_to"; done <"$ROUTES.add"; } >"$ROUTES.new"
+    # 具体网站排在类型前面，否则会先命中类型
+    { grep '^domain ' "$ROUTES.new"; grep '^geo ' "$ROUTES.new"; } >"$ROUTES"; rm -f "$ROUTES.add" "$ROUTES.new"
+    ok "已设置：$* → $(route_label "$_to")"
+    pool_apply
+}
+
+do_site() {  # [list | add 序号|b序号 网站... | del 序号...]
+    need_installed || return 1
+    case "${1:-}" in
+        list) if [ "$(route_count)" = 0 ]; then info "还没有分流规则"; else route_list; fi; return 0 ;;
+        add) shift; [ $# -ge 2 ] || { err "用法: $NAME site add 节点序号|b均衡组序号 网站..."; return 1; }; route_add "$@"; return ;;
+        del)
+            shift; [ $# -gt 0 ] || { err "用法: $NAME site del 序号..."; return 1; }
+            for _k in "$@"; do
+                case "$_k" in ''|*[!0-9]*|0*) err "没有第 $_k 条"; return 1 ;; esac
+                [ "$_k" -le "$(route_count)" ] || { err "没有第 $_k 条"; return 1; }
+            done
+            awk -v del=" $* " 'index(del, " " NR " ") == 0' "$ROUTES" >"$ROUTES.new" && mv -f "$ROUTES.new" "$ROUTES"
+            [ -s "$ROUTES" ] || rm -f "$ROUTES"
+            ok "已删除"; pool_apply; return ;;
+        '') ;;
+        *) err "用法: $NAME site [list | add 序号|b序号 网站... | del 序号...]"; return 1 ;;
+    esac
+    info "让指定的网站固定走某个节点或均衡组，优先于 OpenClash 里的其他规则"
+    if [ "$(route_count)" != 0 ]; then
+        route_list
+        printf '  1 新增或修改  2 删除  回车返回: ' >&2; read -r _k || _k=""
+        case "$_k" in
+            1) ;;
+            2) printf '  删除哪几条（序号，用空格隔开）: ' >&2; read -r _ps || _ps=""
+               # shellcheck disable=SC2086
+               set -f; set -- $_ps; set +f; do_site del "$@"; return ;;
+            *) return 0 ;;
+        esac
+    fi
+    show_nodes
+    if [ "$(pool_count)" != 0 ]; then info "均衡组（用 b1、b2 表示）："; pool_list; fi
+    printf '  走哪个节点（序号，或 b1 表示第 1 个均衡组，回车取消）: ' >&2; read -r _k || _k=""
+    [ -n "$_k" ] || { info "已取消"; return 0; }
+    info "可填网站域名（包含其子域名），也可填类型：$GEO_NAMES"
+    printf '  哪些网站（可多个，用空格隔开）: ' >&2; read -r _ps || _ps=""
+    [ -n "$_ps" ] || { info "已取消"; return 0; }
+    # shellcheck disable=SC2086
+    set -f; set -- $_ps; set +f
+    route_add "$_k" "$@"
+}
+
 #── OpenClash ────────────────────────────────────────────────────────────────
 print_manual_node() {
     printf '\n  请在 OpenClash 使用的配置里手动加入：\n\n  proxies:\n' >&2
@@ -851,10 +1000,16 @@ oc_group() {
     else sed -n "s/^    name: '\(.*\)'\$/\1/p" "$OC_MOD" | sed "s/''/'/g"; fi
 }
 
+oc_core() {
+    for _oc2 in "$R/etc/openclash/core/clash_meta" "$R/tmp/etc/openclash/core/clash_meta"; do
+        [ ! -x "$_oc2" ] || { printf '%s\n' "$_oc2"; return 0; }
+    done
+    return 1
+}
+
 # 用内核自带的配置检查确认支持 inline 提供者，不联网
 oc_core_inline() {
-    for _core in "$R/etc/openclash/core/clash_meta" "$R/tmp/etc/openclash/core/clash_meta"; do
-        [ -x "$_core" ] || continue
+    for _core in $(oc_core); do
         _d=$(mktemp -d "$R/tmp/$NAME.XXXXXX") || return 1
         cat >"$_d/config.yaml" <<'EOF'
 proxy-providers: {t: {type: inline, payload: [{name: a, type: socks5, server: 127.0.0.1, port: 1080}]}}
@@ -886,6 +1041,8 @@ oc_write_last() {  # 策略组
         _add="g['proxies'] = ((g['proxies'].is_a?(Array) ? g['proxies'] : []) - [$_pnm]) + [$_pnm]; "
         _suf=" + [$_prb]"
     fi
+    _rgr=$(route_groups); _rgr=${_rgr%, }; _rru=$(route_rules); _rru=${_rru%, }
+    [ -z "$_rgr" ] || _suf="$_suf + [$_rgr]"
     printf '[Overwrite]\n'
     printf 'ruby_merge_hash "$CONFIG_FILE" "[%s]" "%s"\n' "'proxy-providers'" \
         "'$PROVIDER' => {'type' => 'inline', 'payload' => [$_pl]}"
@@ -893,6 +1050,7 @@ oc_write_last() {  # 策略组
     # 其余组：include-all 会自动包含所有提供者，用 exclude-filter 排除，避免进入自动测速组。
     printf 'ruby_edit "$CONFIG_FILE" "[%s]" "%s"\n' "'proxy-groups'" \
         "(Value['proxy-groups'] || [])$_pre.map{|g| if g.is_a?(Hash) then if $_cond then ${_add}g['use'] = (g['use'].is_a?(Array) ? g['use'] : []).reject{|x| x == '$PROVIDER'} + ['$PROVIDER']; if g['filter'].is_a?(String) && !g['filter'].empty? then g['filter'] = g['filter'] + '|^$_rx\$'; end; elsif g['include-all'] || g['include-all-providers'] then g['exclude-filter'] = (g['exclude-filter'].to_s.empty? ? '' : g['exclude-filter'].to_s + '|') + '^$_rx\$'; end; end; g}$_suf"
+    [ -z "$_rru" ] || printf 'ruby_edit "$CONFIG_FILE" "[%s]" "%s"\n' "'rules'" "[$_rru] + (Value['rules'] || [])"
 }
 
 oc_write_plain() {  # 策略组。内核不支持 inline 时的写法，会排在订阅节点之前
@@ -930,6 +1088,7 @@ oc_attach() {  # 策略组
     else ok "已接入 OpenClash：节点$(each_active quoted_name)加入所有手动选择（select）策略组"; fi
     [ "$_last" = yes ] || warn "OpenClash 内核缺失或版本较旧，节点可能排在订阅节点前面。更新内核后重新执行 $NAME openclash"
     [ -z "$(pool_each pool_name)" ] || if [ "$_last" = yes ]; then ok "负载均衡组也已加入"; else warn "内核较旧，负载均衡组没有写入"; fi
+    [ -z "$(route_rules)" ] || if [ "$_last" = yes ]; then ok "网站分流也已写入"; else warn "内核较旧，网站分流没有写入"; fi
 }
 
 do_openclash() {  # [策略组名]，不填则加入所有 select 组
@@ -1237,11 +1396,11 @@ do_del() {  # [序号]
         _e=$(printf '%s\n' "$_ord" | head -n 1); _nd=$(node_dir "$_e")
         mv -f "$_nd/settings" "$ETC/settings" && mv -f "$_nd/yamabiko.toml" "$ETC/yamabiko.toml" || return 1
         rm -f "$R/tmp/$NAME.state.$_e"; rmdir "$_nd" 2>/dev/null
-        pool_drop 1 "$_e"
+        pool_drop 1 "$_e"; route_drop 1 "$_e"
         _ord=$(printf '%s\n' "$_ord" | sed "s/^$_e\$/1/")
     else
         rmdir "${CONF%/*}" 2>/dev/null
-        pool_drop "$N"
+        pool_drop "$N"; route_drop "$N"
     fi
     save_order "$_ord"
     use_node 1
@@ -1552,6 +1711,8 @@ usage() {
                        统一设置多路径数（1–8），默认用于全部节点
   balance [list | add site|conn 序号... [name=名称] | del 序号]
                        把几个节点合成 OpenClash 里的负载均衡组：site 按网站，conn 按连接
+  site [list | add 序号|b序号 网站... | del 序号...]
+                       让网站固定走某个节点或均衡组（b1 为第 1 个组），可填域名或 netflix 等类型
   update [版本]        更新 yamabiko，默认最新版，失败自动换回；VPS 仍是旧协议时会拦住
   self-update          更新本脚本
   vps [show]           查看各 VPS 上的 Tsubasa 版本，并可选择升级
@@ -1652,7 +1813,8 @@ menu() {
    5 限速、限流与传输方式          13 查看 / 升级各 VPS 上的 Tsubasa
    6 测试所有节点                  14 统一设置多路径数 paths
    7 OpenClash 接入                15 负载均衡 / 带宽叠加
-   8 升级程序（脚本和 yamabiko）    0 退出
+   8 升级程序（脚本和 yamabiko）   16 网站分流
+                                    0 退出
 EOF
         printf '  请选择: ' >&2
         read -r _m || return 0
@@ -1675,6 +1837,7 @@ EOF
             13) ( do_vps ) ;;
             14) ( do_paths ) ;;
             15) ( do_balance ) ;;
+            16) ( do_site ) ;;
             0) return 0 ;;
             '') continue ;;
             *) err "无效选择" ;;
@@ -1699,6 +1862,7 @@ case "${1:-menu}" in
     limits) apply_limits ;;
     paths) need_root; sync_self; shift; do_paths "$@" ;;
     balance) need_root; sync_self; shift; do_balance "$@" ;;
+    site) need_root; sync_self; shift; do_site "$@" ;;
     vps) need_root; sync_self; shift; do_vps "$@" ;;
     sync) need_root; sync_self ;;
     del) need_root; sync_self; do_del "${2:-}" ;;

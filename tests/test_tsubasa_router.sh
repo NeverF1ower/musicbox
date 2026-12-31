@@ -119,6 +119,24 @@ printf '%s' "$line" | grep -q "'strategy' => 'round-robin'.*'empty-fallback' => 
 pool del 3 && pool del 1 || die "delete"; pool_drop 1 2; [ "$(cat "$POOLS")" = "conn 1 Tsubasa 聚合" ] || die "ids after deleting node 1"
 pool del 1; [ ! -e "$POOLS" ] && ! grep -q load-balance "$OC_MOD" || die "last group removed"
 
+# 网站分流：域名清理、非法输入、同站替换、具体网站在前、停用和删除
+site() { do_site "$@" </dev/null 2>/dev/null; }
+printf '#!/bin/sh\ncase "$(cat "$5" 2>/dev/null)" in *nosuch*) exit 1 ;; esac\nexit 0\n' >"$core"; : >"$TR_TEST_ROOT/etc/openclash/GeoSite.dat"
+site add 1 netflix && die "a category without geosite data accepted"; echo x >"$TR_TEST_ROOT/etc/openclash/GeoSite.dat"
+pool add site 1 2 name=G
+site add 1 netflix 'https://WWW.Example.com:443/a?b' && site add b1 chatgpt && site add 2 example.com || die "add sites"
+for bad in nosuch 'a,b.com' 'x;y' 'a.com,DIRECT' "a'b.com" '$(id)' .; do site add 1 "$bad" && die "accepted site $bad"; done
+site add 9 a.com && die "missing node"; site add b9 a.com && die "missing group"
+[ "$(tr '\n' '|' <"$ROUTES")" = "domain example.com node:2|geo netflix node:1|geo openai pool:G|" ] || die "routes: $(cat "$ROUTES")"
+line=$(grep "^ruby_edit.*'rules'" "$OC_MOD")
+[ "$line" = "ruby_edit \"\$CONFIG_FILE\" \"['rules']\" \"['DOMAIN-SUFFIX,example.com,$PROVIDER 分流 🇯🇵 日本', 'GEOSITE,netflix,$PROVIDER 分流 🇭🇰 香港', 'GEOSITE,openai,G'] + (Value['rules'] || [])\"" ] || die "rules: $line"
+[ "$(grep -o "'hidden' => true" "$OC_MOD" | wc -l)" = 2 ] || die "one hidden group per node"
+( use_node 2; set_setting off 1; oc_attach "" >/dev/null 2>&1; grep -q 'example.com,' "$OC_MOD" && die "rule of a disabled node must be left out"; set_setting off 0 ) || exit 1
+pool del 1; grep -q pool: "$ROUTES" && die "rules of a deleted group kept"
+route_drop 1 2; [ "$(cat "$ROUTES")" = "domain example.com node:1" ] || die "ids after deleting node 1"
+site del 2 && die "bad index"; site del 1 && [ ! -e "$ROUTES" ] && ! grep -q "'rules'" "$OC_MOD" || die "last rule removed"
+printf '#!/bin/sh\nexit 0\n' >"$core"
+
 # 同一台 VPS 的新接入码只更新对应节点
 code3=$(echo "$code2" | sed 's/cccc,/cccd,/')
 ( stubs; printf '%s\ny\n\n\nn\n' "$code3" | do_install "" >/dev/null 2>&1 ) || die "update node"

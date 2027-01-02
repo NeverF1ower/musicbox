@@ -1,6 +1,6 @@
 # musicbox
 
-**当前脚本版本 `v0.3.20`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
+**当前脚本版本 `v0.3.21`** · [快速开始](#快速开始) · [Tsubasa 隧道](#tsubasa-隧道) · [命令行选项](#命令行选项) · [更新](#更新)
 
 musicbox（原 songbox）是一款面向 Linux VPS 的交互式管理脚本。可在同一台服务器上管理 Sing-box、Xray-core、Snell、Realm 和 Tsubasa，也可单独使用端口转发、证书、备份和系统维护工具。
 
@@ -427,12 +427,37 @@ tsubasa-router install
 | 上传限速（Mbit/s） | 使用 Yamabiko 的 `max-rate`，改动时该节点重连几秒 |
 | 每秒新建连接数 | 避免 BT、测速等瞬间打开大量连接。超出的连接稍后自动重试 |
 | 多路径数 paths | 1–8，改动时该节点重连几秒。统一设置见菜单 `14`，或 `tsubasa-router paths 3` |
+| FEC | `fec=on` 或 `fec=off`，改动时该节点重连几秒，见下文 |
 
 例如 `tsubasa-router limit 1 down=100 up=20 conn=100`，取消用 `tsubasa-router limit 1 off`，全部节点把序号换成 `all`。没有写的项目，各节点保持原样。
 
 - 限速只针对 TCP，UDP（游戏、语音、QUIC）不受限制。实际速度可能比设定值高一成左右。
 - 下载限速和新建连接限制需要系统带 `nft`（OpenWrt 22.03 起自带）。
 - 这里只管这台路由器。要保护 VPS 不被所有客户端跑满，在 VPS 上执行 `mb --tsubasa limit 280`（或 `18 → 18`），限制全部客户端合计的 TCP 下载速度，`off` 取消。
+
+**检查和开关 FEC（v0.3.21 起）**
+
+FEC 补回 UDP（游戏、通话、QUIC）丢失的包。网页和下载的 TCP 走流模式，自带另一套修复，不受这个开关影响。菜单 `14` 或：
+
+```bash
+tsubasa-router fec          # 查看各节点的开关和累计补回的包数
+tsubasa-router fec test     # 收发一批 UDP 包，约 10 秒到 1 分钟，看是否补包
+tsubasa-router fec on       # 全部开启，后面可写序号只改部分节点
+tsubasa-router fec off 3
+```
+
+| 结果 | 含义 |
+| --- | --- |
+| 正常工作 | 有包丢失并被补回 |
+| 没看到丢包，没补包 | 线路当时没丢包，FEC 没有用上。可在晚上高峰再测 |
+| UDP 太少，看不出 | 还没有足够的 UDP 流量，用 `fec test` |
+| 未启用 | 路由器或 VPS 有一端关着 |
+| 没起作用 | 有丢包却没补回 |
+
+- 两端都开才有用。VPS 默认开启，可用 `mb --tsubasa fec on`（或 `18 → 21`）修改，会影响该 VPS 的所有客户端。
+- 表格里 VPS 一栏取自接入码，不是实时查询。测到补包后会自动改为「开」。
+- 测试包由 OpenClash 的内核临时转发，没有装 OpenClash 时只能查看累计值。
+- 数据只反映下载方向，上传方向由 VPS 修复。
 
 **负载均衡和带宽叠加（v0.3.19 起）**
 
@@ -493,6 +518,7 @@ UDP 被限速时，隧道再优化也快不起来。可以让隧道套上 TCP �
 | `tsubasa-router limit [序号\|all] [...]` | 限速与限流，见上文 |
 | `tsubasa-router self-update` | 更新脚本本身 |
 | `tsubasa-router paths [数量] [序号...]` | 统一设置多路径数，默认用于全部节点 |
+| `tsubasa-router fec [show\|test\|on\|off] [序号...]` | 查看、检查和开关 FEC |
 | `tsubasa-router balance [list\|add\|del]` | 管理负载均衡组 |
 | `tsubasa-router site [list\|add\|del]` | 管理网站分流 |
 | `tsubasa-router vps [show]` | 查看各 VPS 上的 Tsubasa 版本 |
@@ -761,6 +787,12 @@ vless --backup
 ## 更新
 
 已安装 musicbox 的 VPS 可运行 `mb`，选择主菜单 `11`。确认更新后重新运行 `mb`，检查标题栏版本。更新脚本不会自动安装或升级独立的 Tsubasa 服务，请另行执行 `mb --tsubasa upgrade`。
+
+### v0.3.21
+
+- 路由器客户端：第 14 项增加 FEC，可查看开关、检查是否生效，全部开启或关闭。
+- 新增 `mb --tsubasa fec on|off`（或 `18 → 21`）：安装后也能开关网关的 FEC。
+- 修复：路由器日志里反复出现 `permission denied`。线路记录在重启节点后保留（重启路由器后清空）。首次升级后，节点会因此重启一次。
 
 ### v0.3.20
 

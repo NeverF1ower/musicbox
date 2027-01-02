@@ -17,7 +17,7 @@
 #    不在公网线路上丢包，因此不会增加重传。上传限速用 yamabiko 自己的 max-rate
 #═══════════════════════════════════════════════════════════════════════════════
 
-SCRIPT_VER="0.3.20"
+SCRIPT_VER="0.3.21"
 END_MARK="# END tsubasa-openwrt.sh"      # 最后一行，用来确认下载完整
 SCRIPT_URL="https://raw.githubusercontent.com/NeverF1ower/musicbox/main/router/tsubasa-openwrt.sh"
 
@@ -44,6 +44,8 @@ ORDER="$ETC/order"
 NFT_TABLE="tsubasa_router"
 VER_CACHE="$R/tmp/$NAME.latest"    # 时间 最新脚本 最新 yamabiko
 VPS_CACHE="$R/tmp/$NAME.vps"          # 各 VPS 的 Tsubasa 版本，每个节点一个文件
+RUN="$R/tmp/$NAME.run"                # 每个节点一个目录：状态接口 ctl.sock 和线路记录
+FEC_PORT=28200                       # FEC 测试时临时使用的本机 UDP 端口起点
 VPS_PORT=19531                       # VPS 上 mb --tsubasa remote 的端口，只在隧道内监听
 CRON="$R/etc/crontabs/root"
 CRON_TAG="#$NAME-watchdog"
@@ -162,9 +164,11 @@ term_cols() { { stty size </dev/tty; } 2>/dev/null | awk '{print $2}'; }   # 没
 # 按显示宽度对齐的表格。逐字节解析 UTF-8，不依赖系统语言设置（OpenWrt 的 awk 按字节处理）。
 # 边框只用 ASCII：制表符号和 ≤ 在一些中文字体里占两格，会错位。
 # 国旗换成两位国家代码：很多 SSH 终端显示不了国旗，宽度也不一致。窗口太窄时省去后面的列。
-show_nodes() {
+show_nodes() { { printf '#\t节点\t状态\tTsubasa\t本机端口\tpaths\t限速\t服务器\n'; each_node node_row; } | draw_table; }
+
+draw_table() {  # 标准输入为制表符分隔的 8 列。窗口太窄时从右边开始省略
     _tw=$(term_cols)
-    { printf '#\t节点\t状态\tTsubasa\t本机端口\tpaths\t限速\t服务器\n'; each_node node_row; } | LC_ALL=C awk -F '\t' -v cols="${_tw:-0}" '
+    LC_ALL=C awk -F '\t' -v cols="${_tw:-0}" '
         function scan(s,   n, i, c, k, cp) {   # 结果：W 显示宽度，T 换掉国旗后的文字
             W = 0; T = ""; n = length(s)
             for (i = 1; i <= n; i += k) {
@@ -337,12 +341,14 @@ udp = false
 EOF
 }
 
-# 把本节点的上传限速、多路径数和传输方式写进配置。更换接入码后也会重新套用
+# 把本节点的上传限速、多路径数、传输方式和 FEC 写进配置。更换接入码后也会重新套用
 tune_conf() {  # 文件
     _up=$(setting up 0); _pt=$(setting paths 0); _tr=$(setting transport udp)
     sed -i "s/^transport = .*/transport = \"$_tr\"/" "$1" || return 1
     sed -i '/^max-rate = /d' "$1" || return 1
     [ "$_pt" = 0 ] || sed -i "s/^paths = .*/paths = $_pt/" "$1" || return 1
+    case "$(setting fec)" in on) _fc=true ;; off) _fc=false ;; *) _fc="" ;; esac
+    [ -z "$_fc" ] || sed -i "/^\[fec\]/,/^enabled = /s/^enabled = .*/enabled = $_fc/" "$1" || return 1
     [ "$_up" = 0 ] || sed -i "s/^paths = .*/&\\
 max-rate = \"${_up}M\"/" "$1"
 }
@@ -448,7 +454,7 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-    local conf id
+    local conf id user dir want
     [ -x "$BIN" ] || return 1
     # 默认只有 208 KB，高速下载时瞬间到达的数据放不下。上游建议 4–8 MB
     [ "\$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 8388608)" -ge 8388608 ] ||
@@ -458,12 +464,22 @@ start_service() {
         grep -qx 'off=1' "\${conf%/*}/settings" 2>/dev/null && continue
         id="\${conf%/yamabiko.toml}"; id="\${id##*/}"
         case "\$id" in [0-9]*) ;; *) id=1 ;; esac
+        # fake-TCP 要用原始套接字，只有这种节点以 root 运行，其余为 nobody。所属组不变
+        user=nobody; ! grep -q '^transport = "faketcp' "\$conf" || user=root
+        # 状态接口和线路记录放在内存里。目录建不了就不写 control，否则 yamabiko 不肯启动
+        dir="$RUN/\$id"; want=""
+        mkdir -p "\$dir" && chmod 755 "$RUN" && chmod 700 "\$dir" && chown -R "\$user:nogroup" "\$dir" && want="control = \"unix:\$dir/ctl.sock\""
+        if [ "\$(grep '^control = ' "\$conf")" != "\$want" ]; then
+            ( umask 077; awk -v w="\$want" '/^control = / { next } { print } /^transport = / && w { print w }' "\$conf" >"\$conf.new" ) &&
+                [ -s "\$conf.new" ] && cat "\$conf.new" >"\$conf"
+            rm -f "\$conf.new"
+        fi
         procd_open_instance "node\$id"
         procd_set_param command "$BIN" -config "\$conf"
         # gid 65534：OpenClash 的规则跳过该组，yamabiko 到 VPS 的流量不会再被代理一次
-        # fake-TCP 要用原始套接字，只有这种节点以 root 运行，其余为 nobody。所属组不变
-        if grep -q '^transport = "faketcp' "\$conf"; then procd_set_param user root; else procd_set_param user nobody; fi
+        procd_set_param user "\$user"
         procd_set_param group nogroup
+        procd_set_param env XDG_CACHE_HOME="\$dir"
         procd_set_param limits nofile="65535 65535"
         procd_set_param respawn 3600 5 0
         procd_set_param no_new_privs 1
@@ -614,6 +630,8 @@ ask_limit() {  # 提示 当前值 上限 -> L_VAL，直接回车则为空，表�
     done
 }
 
+conf_fec() { sed -n '/^\[fec\]/,/^enabled = /s/^enabled = //p' "$CONF"; }   # true 或 false
+
 conf_paths() { _cp=$(sed -n 's/^paths = //p' "$CONF"); printf '%s\n' "${_cp:-1}"; }
 
 tr_name() { case "$1" in faketcp) echo "TCP 伪装" ;; faketcp-auto) echo "自动" ;; *) echo UDP ;; esac; }
@@ -629,7 +647,7 @@ apply_transport() {  # 原来的方式
     return 1
 }
 
-do_limit() {  # [序号...|all] [off | down= up= conn= paths= transport=]。没提到的项目各节点保持原样
+do_limit() {  # [序号...|all] [off | down= up= conn= paths= transport= fec=]。没提到的项目各节点保持原样
     need_installed || return 1
     _tg=""
     while [ $# -gt 0 ]; do case "$1" in all|a|[0-9]*) _tg="$_tg $1"; shift ;; *) break ;; esac; done
@@ -644,7 +662,7 @@ do_limit() {  # [序号...|all] [off | down= up= conn= paths= transport=]。没�
         "  "|*" a "*|*" all "*) _ids=$(nodes) ;;
         *) for _k in $_tg; do _k2=$(node_at "$_k") || { err "没有序号为 $_k 的节点"; return 1; }; _ids="$_ids $_k2"; done ;;
     esac
-    N_down=; N_up=; N_conn=; N_paths=; N_tr=
+    N_down=; N_up=; N_conn=; N_paths=; N_tr=; N_fec=
     if [ $# = 0 ]; then
         # shellcheck disable=SC2086
         set -- $_ids
@@ -669,7 +687,8 @@ do_limit() {  # [序号...|all] [off | down= up= conn= paths= transport=]。没�
             off) N_down=0; N_up=0; N_conn=0 ;;
             down=*) N_down=${_kv#*=} ;; up=*) N_up=${_kv#*=} ;; conn=*) N_conn=${_kv#*=} ;; paths=*) N_paths=${_kv#*=} ;;
             transport=udp) N_tr=udp ;; transport=tcp) N_tr=faketcp ;; transport=auto) N_tr=faketcp-auto ;;
-            *) err "不认识的参数 $_kv，可用 down= up= conn= paths= transport=udp|tcp|auto 或 off"; return 1 ;;
+            fec=on|fec=off) N_fec=${_kv#*=} ;;
+            *) err "不认识的参数 $_kv，可用 down= up= conn= paths= fec=on|off transport=udp|tcp|auto 或 off"; return 1 ;;
         esac
     done
     is_limit "${N_down:-0}" 10000 && is_limit "${N_up:-0}" 10000 && is_limit "${N_conn:-0}" 10000 && is_limit "${N_paths:-1}" 8 && [ "$N_paths" != 0 ] || {
@@ -684,14 +703,19 @@ do_limit() {  # [序号...|all] [off | down= up= conn= paths= transport=]。没�
         [ -z "$N_up" ] || set_setting up "$N_up"
         [ -z "$N_conn" ] || set_setting conn "$N_conn"
         [ -z "$N_paths" ] || [ "$N_paths" = "$(conf_paths)" ] || set_setting paths "$N_paths"
+        if [ -n "$N_fec" ]; then
+            # 脚本以前不改 FEC，所以没设置过又是关闭的，说明接入码里就是关闭，即 VPS 没开
+            [ -n "$(setting fec)" ] || [ "$(conf_fec)" != false ] || set_setting vpsfec off
+            set_setting fec "$N_fec"
+        fi
         _old_conf=$(cat "$CONF"); tune_conf "$CONF" || return 1
-        # 上传限速和 paths 写在配置里，改动后要重启该节点。下载和连接限制立即生效
+        # 上传限速、paths 和 FEC 写在配置里，改动后要重启该节点。下载和连接限制立即生效
         if [ "$_old_conf" != "$(cat "$CONF")" ] && [ ! -f "$ETC/stopped" ] && ! is_off; then
             info "正在重启节点「$NODE」"
             if [ "$_otr" != "$_ntr" ]; then apply_transport "$_otr" || _ret=1
             else restart_node; sleep 1; wait_listen || warn "节点「$NODE」没有就绪，请稍后查看状态"; fi
         fi
-        ok "「$NODE」$(limit_text)，paths $(conf_paths)"
+        ok "「$NODE」$(limit_text)，paths $(conf_paths)，FEC $(onoff "$(conf_fec)")"
     done
     apply_limits && return $_ret
 }
@@ -715,6 +739,153 @@ do_paths() {  # [数量] [序号...|all]，默认全部节点
     [ $# -gt 0 ] || set -- all
     for _k in "$@"; do case "$_k" in all|a) ;; ''|*[!0-9]*) err "没有序号为 $_k 的节点"; return 1 ;; esac; done
     do_limit "$@" "paths=$_np"
+}
+
+#── FEC ──────────────────────────────────────────────────────────────────────
+# FEC 要两端都开才有用，并且只管 UDP（游戏、通话、QUIC）。网页和下载的 TCP 走流模式，自带另一套修复
+onoff() { if [ "$1" = true ]; then echo 开; else echo 关; fi; }
+
+fec_read() {  # 从状态接口读本次运行的累计值 -> F_GOT 收到 UDP 包 F_FIX 补回 F_LOSS 线路丢包%
+    F_GOT=; F_FIX=; F_LOSS=
+    [ -S "$RUN/$N/ctl.sock" ] || return 1
+    _fs=$(curl -q -s -m 3 --unix-socket "$RUN/$N/ctl.sock" http://localhost/status 2>/dev/null | tr -d ' ",' | awk -F: '
+        /^loss_pct:/ && l == "" { l = $2 } /^delivered:/ && d == "" { d = $2 } /^recovered:/ && r == "" { r = $2 }
+        END { if (d ~ /^[0-9]+$/ && r ~ /^[0-9]+$/ && l ~ /^[0-9.e+-]+$/) printf "%d %d %.1f", d, r, l }')
+    [ -n "$_fs" ] || return 1
+    read -r F_GOT F_FIX F_LOSS <<EOF
+$_fs
+EOF
+}
+
+fec_base() { ! fec_read || printf '%s %s %s\n' "$N" "$F_GOT" "$F_FIX"; }
+
+fec_row() {  # [测试前的数值文件]。给出文件时只显示这次测试的增量
+    if [ -n "${1:-}" ]; then case " $FEC_IDS " in *" $N "*) ;; *) return 0 ;; esac; fi
+    _fn=$(onoff "$(conf_fec)"); _fv=开; [ "$(setting vpsfec)" != off ] || _fv=关
+    if is_off || [ -f "$ETC/stopped" ]; then _ft="\033[90m未运行\033[0m"
+    elif ! fec_read; then _ft="\033[90m读不到数据\033[0m"
+    else
+        if [ -n "${1:-}" ] && read -r _b1 _b2 <<EOF
+$(sed -n "s/^$N //p" "$1")
+EOF
+        then [ "${_b1:-0}" -gt "$F_GOT" ] || { F_GOT=$((F_GOT - ${_b1:-0})); F_FIX=$((F_FIX - ${_b2:-0})); }; fi
+        if [ "$F_FIX" -gt 0 ]; then
+            _ft="\033[32m正常工作\033[0m"
+            # 补回过包，说明 VPS 也开着
+            if [ "$_fv" = 关 ]; then _fv=开; set_setting vpsfec ""; fi
+        elif [ "$_fn" = 关 ] || [ "$_fv" = 关 ]; then _ft="\033[33m未启用\033[0m"; F_LOSS=    # 不开 FEC 时程序不统计丢包
+        elif [ "$F_GOT" -lt 100 ]; then _ft="\033[90mUDP 太少，看不出\033[0m"
+        elif awk -v l="$F_LOSS" 'BEGIN { exit !(l < 0.5) }'; then _ft="没看到丢包，没补包"
+        elif [ "$F_GOT" -lt 300 ]; then _ft="\033[90mUDP 太少，看不出\033[0m"
+        else _ft="\033[31m没起作用\033[0m"; fi
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%b\n' "$POS" "$NODE" "$_fn" "$_fv" "${F_GOT:--}" "${F_FIX:--}" "$([ -z "$F_LOSS" ] && echo - || echo "$F_LOSS%")" "$_ft"
+}
+
+fec_table() { { printf '#\t节点\t路由器\tVPS\t收到UDP\t补回\t线路丢包\tFEC\n'; each_node fec_row "${1:-}"; } | draw_table; }
+
+fec_ready() {  # 旧版脚本启动的进程没有状态接口，重启一次才有
+    [ ! -f "$ETC/stopped" ] || { err "服务处于停止状态，请先执行 $NAME start"; return 1; }
+    _miss=""; for _id in $(active_nodes); do [ -S "$RUN/$_id/ctl.sock" ] || _miss=1; done
+    [ -n "$_miss" ] || return 0
+    ask_yes "读取 FEC 数据需要先重启一次节点（断开几秒，以后不用）?" || return 1
+    "$INIT" restart; any_listen || { err "启动失败，请查看日志"; return 1; }
+    for _id in $(active_nodes); do ( use_node "$_id"; wait_listen ) || :; done
+}
+
+# 经各节点发 DNS 查询（UDP），由 OpenClash 内核转成 SOCKS5。每个节点约 400 个包，只在测试时运行几十秒
+fec_traffic() (  # 节点编号...
+    _core=$(oc_core) && has nslookup || return 1
+    _d=$(mktemp -d "$R/tmp/$NAME.XXXXXX") || return 1
+    _mp=""; trap '[ -z "$_mp" ] || kill "$_mp" 2>/dev/null; rm -rf "$_d"' EXIT
+    trap 'exit 1' INT TERM
+    {
+        printf 'mode: rule\nlog-level: silent\nipv6: false\nproxies:\n'
+        for _id in "$@"; do use_node "$_id"; printf '  - {name: n%s, type: socks5, server: 127.0.0.1, port: %s, udp: true}\n' "$_id" "$(socks_port)"; done
+        printf 'tunnels:\n'
+        for _id in "$@"; do printf '  - {network: [udp], address: "127.0.0.1:%s", target: "%s:53", proxy: n%s}\n' $((FEC_PORT + _id)) "${TR_FEC_DNS:-1.1.1.1}" "$_id"; done
+        printf 'rules: ["MATCH,DIRECT"]\n'
+    } >"$_d/config.yaml"
+    "$_core" -d "$_d" -f "$_d/config.yaml" >/dev/null 2>&1 &
+    _mp=$!
+    sleep 3; kill -0 "$_mp" 2>/dev/null || return 1
+    _end=$(($(date +%s) + 60)); _i=0
+    while [ "$_i" -lt 20 ] && [ "$(date +%s)" -lt "$_end" ]; do
+        _i=$((_i + 1)); _ps=""
+        for _id in "$@"; do
+            for _j in 1 2 3 4 5 6 7 8 9 10; do
+                nslookup example.com "127.0.0.1:$((FEC_PORT + _id))" >/dev/null 2>&1 &
+                _ps="$_ps $!"
+            done
+        done
+        # shellcheck disable=SC2086
+        wait $_ps
+    done
+    return 0
+)
+
+fec_test() {  # [序号...]，默认全部启用的节点
+    fec_ready || return 1
+    FEC_IDS=""
+    if [ $# = 0 ] || [ "$1" = all ]; then FEC_IDS=$(active_nodes | tr '\n' ' ')
+    else for _k in "$@"; do
+        _k2=$(node_at "$_k") || { err "没有序号为 $_k 的节点"; return 1; }
+        active_nodes | grep -Fxq "$_k2" || { err "序号 $_k 的节点已停用"; return 1; }
+        FEC_IDS="$FEC_IDS$_k2 "
+    done; fi
+    _bf=$(mktemp "$R/tmp/$NAME.XXXXXX") || return 1
+    each_active fec_base >"$_bf"
+    info "正在经各节点收发 UDP 测试包，最多 1 分钟"
+    # shellcheck disable=SC2086
+    if ! fec_traffic $FEC_IDS; then
+        rm -f "$_bf"
+        warn "找不到 OpenClash 内核或内核没能启动，不能自动发送测试包"
+        info "可以让 speed.cloudflare.com 走要测的节点，用浏览器打开它测完（含 UDP 丢包测试），再执行 $NAME fec 查看"
+        return 1
+    fi
+    sleep 1; fec_table "$_bf"; rm -f "$_bf"
+    info "没丢包时不会补包，可在晚上高峰再测。若确定线路丢包却没补，在 VPS 上用 mb --tsubasa fec 看是否开启"
+    fec_note
+}
+
+fec_note() {
+    info "FEC 只管 UDP（游戏、通话等）。网页和下载走 TCP，有自带的修复，不受这个开关影响"
+    _vo=""; for _id in $(nodes); do use_node "$_id"; [ "$(setting vpsfec)" != off ] || _vo="$_vo「$NODE」"; done
+    use_node 1
+    [ -z "$_vo" ] || warn "${_vo}的 VPS 没开 FEC，路由器这端单独开没有用。请在 VPS 上执行 mb --tsubasa fec on"
+}
+
+do_fec() {  # [show | test | on | off] [序号...|all]
+    need_installed || return 1
+    _fa="${1:-show}"; [ $# = 0 ] || shift
+    for _k in "$@"; do case "$_k" in all|a) ;; ''|*[!0-9]*) err "没有序号为 $_k 的节点"; return 1 ;; esac; done
+    case "$_fa" in
+        show) fec_ready || return 1; fec_table; info "数值从节点启动时累计。要马上确认是否生效，用 $NAME fec test"; fec_note ;;
+        test) fec_test "$@" ;;
+        on|off)
+            [ $# -gt 0 ] || set -- all
+            do_limit "$@" "fec=$_fa" || return 1
+            fec_note ;;
+        *) err "用法: $NAME fec [show | test [序号...] | on [序号...] | off [序号...]]"; return 1 ;;
+    esac
+}
+
+menu_paths() {
+    need_installed || return 1
+    printf '  1 统一设置 paths        2 查看 FEC 状态        3 测试 FEC 是否生效\n' >&2
+    printf '  4 全部开启 FEC          5 全部关闭 FEC         6 只改部分节点的 FEC\n  请选择（回车取消）: ' >&2
+    read -r _m2 || return 0
+    case "$_m2" in
+        1) do_paths ;; 2) do_fec show ;; 3) do_fec test ;; 4) do_fec on ;; 5) do_fec off ;;
+        6)
+            show_nodes
+            printf '  哪些节点（序号，可多个，回车取消）: ' >&2; read -r _ps || _ps=""
+            [ -n "$_ps" ] || return 0
+            printf '  1 开启  2 关闭: ' >&2; read -r _m2 || return 0
+            # shellcheck disable=SC2086
+            set -f; set -- $_ps; set +f
+            case "$_m2" in 1) do_fec on "$@" ;; 2) do_fec off "$@" ;; *) info "已取消" ;; esac ;;
+    esac
 }
 
 #── OpenClash 负载均衡组 ─────────────────────────────────────────────────────
@@ -1341,7 +1512,8 @@ do_install() {
     chmod 755 "$SELF"
     NODE="$N_NAME"
     # 密钥只有 root 和服务所在的组可读
-    if ! { write_settings "$_p" "$NODE" && set_setting off 0 && (umask 077; write_conf "$_t/conf" "$_p") && tune_conf "$_t/conf" &&
+    _vf=""; [ "$C_FEC" != false ] || _vf=off
+    if ! { write_settings "$_p" "$NODE" && set_setting off 0 && set_setting vpsfec "$_vf" && (umask 077; write_conf "$_t/conf" "$_p") && tune_conf "$_t/conf" &&
            { cmp -s "$_t/yamabiko" "$BIN" || { cp "$_t/yamabiko" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN"; }; } &&
            cp "$_t/conf" "$CONF" && chown root:nogroup "$ETC" "$CONF" && chmod 750 "$ETC" && chmod 640 "$CONF" &&
            { [ "$N" = 1 ] || { chown root:nogroup "$ETC/nodes" "${CONF%/*}" && chmod 750 "$ETC/nodes" "${CONF%/*}"; }; } &&
@@ -1514,7 +1686,7 @@ do_uninstall() {
     cron_set off
     each_node clear_state
     ! has nft || nft delete table inet "$NFT_TABLE" 2>/dev/null
-    unlink_menu; rm -rf "$LIB" "$ETC"; rm -f "$LINK" "$VER_CACHE" "$VPS_CACHE" "$VPS_CACHE".*
+    unlink_menu; rm -rf "$LIB" "$ETC"; rm -rf "$RUN"; rm -f "$LINK" "$VER_CACHE" "$VPS_CACHE" "$VPS_CACHE".*
     ok "已卸载。VPS 上对应的客户端可用 mb --tsubasa client-del <名称> 移除"
     [ "$_oc" = no ] || oc_restart
 }
@@ -1705,10 +1877,14 @@ usage() {
   on | off [序号...]   启用或停用节点。停用的只保存，不运行，不占内存
   rename [序号] [名称] 修改节点名称，可带国旗（:us: 会换成 🇺🇸）
   order [新顺序]       调整节点顺序，如 order 3 1 2
-  limit [序号...|all] [down=100 up=20 conn=100 paths=2 transport=udp|tcp|auto | off]
+  limit [序号...|all] [down=100 up=20 conn=100 paths=2 transport=udp|tcp|auto fec=on|off | off]
                        按节点限速（Mbit/s）和限制每秒新建连接数，0 为不限。没写的项目不变
   paths [数量] [序号...]
                        统一设置多路径数（1–8），默认用于全部节点
+  fec [show]           查看各节点的 FEC 开关和补回的包数
+  fec test [序号...]   收发一批 UDP 包，检查 FEC 是否生效
+  fec on | off [序号...]
+                       开启或关闭 FEC，默认用于全部节点
   balance [list | add site|conn 序号... [name=名称] | del 序号]
                        把几个节点合成 OpenClash 里的负载均衡组：site 按网站，conn 按连接
   site [list | add 序号|b序号 网站... | del 序号...]
@@ -1811,7 +1987,7 @@ menu() {
    3 调整顺序                      11 卸载
    4 删除节点                      12 启用 / 停用节点
    5 限速、限流与传输方式          13 查看 / 升级各 VPS 上的 Tsubasa
-   6 测试所有节点                  14 统一设置多路径数 paths
+   6 测试所有节点                  14 多路径 paths 与 FEC
    7 OpenClash 接入                15 负载均衡 / 带宽叠加
    8 升级程序（脚本和 yamabiko）   16 网站分流
                                     0 退出
@@ -1835,7 +2011,7 @@ EOF
             11) ( do_uninstall ) ;;
             12) ( do_switch toggle ) ;;
             13) ( do_vps ) ;;
-            14) ( do_paths ) ;;
+            14) ( menu_paths ) ;;
             15) ( do_balance ) ;;
             16) ( do_site ) ;;
             0) return 0 ;;
@@ -1861,6 +2037,7 @@ case "${1:-menu}" in
     limit) need_root; sync_self; shift; do_limit "$@" ;;
     limits) apply_limits ;;
     paths) need_root; sync_self; shift; do_paths "$@" ;;
+    fec) need_root; sync_self; shift; do_fec "$@" ;;
     balance) need_root; sync_self; shift; do_balance "$@" ;;
     site) need_root; sync_self; shift; do_site "$@" ;;
     vps) need_root; sync_self; shift; do_vps "$@" ;;

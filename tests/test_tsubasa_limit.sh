@@ -38,6 +38,14 @@ _ts_transport udp >/dev/null 2>&1; cmp -s "$TS_CONF" "$TEST_ROOT/orig" || fail "
 NOTCP=1; _ts_transport auto >/dev/null 2>&1 && fail "no TCP listener reported as success"; cmp -s "$TS_CONF" "$TEST_ROOT/orig" || fail "transport not rolled back"
 TCP=1; _ts_transport auto >/dev/null 2>&1 && fail "TCP port in use accepted"
 unset -f sleep ss; unset NOTCP
+# FEC：写入、客户端配置同步、失败还原
+printf '%s\nfec = true\nmode = "server"\npeers = "x"\n' "$TS_MARK" >"$TS_CONF"; cp "$TS_CONF" "$TEST_ROOT/orig"; mkdir -p "$TS_HOME/clients/a"
+printf 'paths = 1\n\n[fec]\nenabled = true\n\n[obfs]\nenabled = true\n' >"$TS_HOME/clients/a/yamabiko.toml"
+_ts_start() { [[ -f "$TEST_ROOT/ok" ]]; }
+_ts_fec off >/dev/null 2>&1 && grep -Fxq 'fec = false' "$TS_CONF" && [[ "$(grep enabled "$TS_HOME/clients/a/yamabiko.toml" | tr '\n' ' ')" == "enabled = false enabled = true " ]] || fail "FEC off"
+_ts_fec on >/dev/null 2>&1; cmp -s "$TS_CONF" "$TEST_ROOT/orig" || fail "FEC on"
+_ts_fec maybe >/dev/null 2>&1 && fail "bad FEC value"
+rm "$TEST_ROOT/ok"; _ts_fec off >/dev/null 2>&1 && fail "failed FEC restart"; cmp -s "$TS_CONF" "$TEST_ROOT/orig" || fail "FEC not rolled back"; touch "$TEST_ROOT/ok"
 pass "gateway limit is validated, replaced, removed and rolled back"
 
 # --- 路由器
@@ -91,6 +99,23 @@ for i in 1 2 3; do use_node $i; [ "$(conf_paths)" = 5 ] || die "paths of node $i
 printf '2\n1 3\n' | do_paths >/dev/null 2>&1; [ "$(use_node 1; conf_paths)$(use_node 2; conf_paths)$(use_node 3; conf_paths)" = 252 ] || die "paths of chosen nodes"
 for bad in 0 9 x 2.5; do do_paths $bad >/dev/null 2>&1 && die "paths accepted $bad"; done; do_paths 3 9 >/dev/null 2>&1 && die "paths accepted a missing node"
 do_limit all paths=3 >/dev/null 2>&1
+# FEC：全部开关、只改部分、混淆等其他段不受影响、换接入码后保留、识别 VPS 端未开
+: >"$TR_TEST_ROOT/rn"; do_fec off >/dev/null 2>&1 || die "fec off"
+for i in 1 2 3; do use_node $i; [ "$(conf_fec)" = false ] && [ "$(sed -n '/^\[obfs\]/{n;p;}' "$CONF")" = "enabled = true" ] || die "fec of node $i"; done
+[ "$(sort -u "$TR_TEST_ROOT/rn" | wc -l)" = 3 ] || die "fec must restart every changed node"
+do_fec on 2 >/dev/null 2>&1; [ "$(use_node 1; conf_fec)$(use_node 2; conf_fec)$(use_node 3; conf_fec)" = falsetruefalse ] || die "fec of chosen nodes"
+use_node 3; write_conf "$CONF" 17893; tune_conf "$CONF"; [ "$(conf_fec)" = false ] || die "fec lost with a new code"
+for bad in "on 9" "on x" "maybe"; do do_fec $bad >/dev/null 2>&1 && die "fec accepted $bad"; done
+[ -z "$(use_node 3; setting vpsfec)" ] || die "VPS wrongly marked"
+use_node 3; set_setting fec ""; sed -i '/^\[fec\]/{n;s/true/false/;}' "$CONF"; C_FEC=false; write_conf "$CONF" 17893; C_FEC=true
+do_fec on >/dev/null 2>"$TR_TEST_ROOT/e"; use_node 3; [ "$(conf_fec)" = true ] && [ "$(setting vpsfec)" = off ] && grep -q '「N3」的 VPS 没开 FEC' "$TR_TEST_ROOT/e" || die "VPS without FEC not reported"
+# 表格的结论，数据由假的状态接口给出
+stats() { fec_read() { F_GOT=$1 F_FIX=$2 F_LOSS=$3; }; eval "fec_read() { F_GOT=$1; F_FIX=$2; F_LOSS=$3; }"; POS=1; fec_row ${4:+"$4"}; }
+use_node 1; FEC_IDS="1"; echo "1 500 40" >"$TR_TEST_ROOT/base"
+stats 900 30 4.0 | grep -q '正常工作' && stats 900 0 0.0 | grep -q '没看到丢包' && stats 900 0 5.0 | grep -q '没起作用' && stats 50 0 5.0 | grep -q 'UDP 太少' || die "verdicts"
+stats 900 40 5.0 "$TR_TEST_ROOT/base" | grep -q "$(printf '\t400\t0\t5.0%%\t').*没起作用" || die "increment"
+stats 30 2 5.0 "$TR_TEST_ROOT/base" | grep -q "$(printf '\t30\t2\t')" || die "counters restarted during the test"
+use_node 3; stats 900 0 0.0 | grep -q "$(printf '\t关\t900\t0\t-\t').*未启用" || die "VPS off"; stats 900 9 1.0 | grep -q 正常工作; [ -z "$(setting vpsfec)" ] || die "VPS mark must clear once packets are repaired"
 do_limit all off 2>/dev/null; grep -q 'chain' "$TR_TEST_ROOT/nft" && die "off must remove the rules"
 use_node 2; grep -q max-rate "$CONF" && die "upload limit left"
 use_node 1; [ "$(setting probe)" = http://p/ ] || die "probe setting lost"

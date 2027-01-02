@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
 fi
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  musicbox v0.3.20 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
+#  musicbox v0.3.21 [Sing-box + Xray + Realm + Tsubasa]（原 songbox）
 #
 #  架构:
 #    • Sing-box 内核: 承载常规代理协议（TCP/TLS/QUIC 统一管理）
@@ -40,6 +40,11 @@ fi
 #  Surge 订阅（v0.1.5）:
 #    /surge        兼容版，不含 VLESS，适用于全部 Surge 版本
 #    /surge-vless  含 VLESS（REALITY / Vision / WS / XHTTP / ENC），需 Surge iOS 6.0+ / Mac 6.12+
+#
+#  v0.3.21
+#    • 路由器客户端：第 14 项增加 FEC，可查看开关、检查是否生效，全部开启或关闭
+#    • 新增 mb --tsubasa fec on|off：安装后也能开关网关的 FEC
+#    • 修复：路由器日志里反复出现的 permission denied，线路记录在重启节点后保留
 #
 #  v0.3.20
 #    • 新增「出站仅 IPv4」：整台 VPS 访问外部只走 IPv4，所有协议生效，IPv6 入站不受影响（mb --ipv4-out on）
@@ -159,7 +164,7 @@ fi
 #    • Oracle Linux 使用 oracle-epel-release；Realm 依赖只装缺失项，避免 coreutils-single 冲突
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="0.3.20"
+readonly VERSION="0.3.21"
 readonly AUTHOR="NeverF1ower"
 readonly SCRIPT_NAME="musicbox"
 readonly CUSTOM_BUILD="review1+nginx-xhttp+shared-routing+xray-dual+backup-v2+compat-upgrade+realm+subscription-sync+sb-1.14+surge-vless-sub+snell-6.0.0+alpine-cpu-quota+realm-udp-limit+realm-glibc-fallback+sb-1.14.8-musl+sb-log-level+musicbox+nat-systemd+systools+reinstall+tsubasa+tsubasa-300+tslink+openwrt-router+ts-latest"
@@ -15929,6 +15934,37 @@ _ts_transport() (  # [auto | udp]
     fi
 )
 
+# 网关的 FEC。要客户端也开着才有用，只管 UDP；TCP 走流模式，不受影响。
+_ts_fec() (  # [on | off]
+    local want="${1:-}" cur bak f
+    _ts_gateway_profile || { _err "仅 Yamabiko 网关支持"; return 1; }
+    cur=$(sed -n 's/^fec = \(true\|false\)$/\1/p' "$TS_CONF")
+    [[ -n "$cur" ]] || { _err "无法读取 FEC 设置"; return 1; }
+    if [[ -z "$want" ]]; then
+        _info "FEC 当前$([[ "$cur" == true ]] && echo 开启 || echo 关闭)。它补回 UDP（游戏、通话等）丢失的包，网页和下载不受影响"
+        _ask_yes "$([[ "$cur" == true ]] && echo 关闭 || echo 开启)?" || return 0
+        want=$([[ "$cur" == true ]] && echo off || echo on)
+    fi
+    case "$want" in on) want=true ;; off) want=false ;; *) _err "可选 on 或 off"; return 1 ;; esac
+    [[ "$want" != "$cur" ]] || { _info "FEC 未改变"; return 0; }
+    bak=$(mktemp "$TS_HOME/.fec.XXXXXX") && cp -p "$TS_CONF" "$bak" || return 1
+    trap 'rm -f -- "$bak"' EXIT
+    sed "s/^fec = .*/fec = $want/" "$bak" >"$TS_CONF" || { cp -p "$bak" "$TS_CONF"; return 1; }
+    if svc status "$TS_SVC" && ! _ts_start restart; then
+        cp -p "$bak" "$TS_CONF"; _ts_start restart
+        _err "重启未通过检查，已还原"; return 1
+    fi
+    # 保存在本机的客户端配置一并更新，以后导出时两端一致
+    for f in "$TS_HOME/yamabiko.toml" "$TS_HOME"/clients/*/yamabiko.toml; do
+        [[ ! -f "$f" || -L "$f" ]] || sed -i "/^\[fec\]/,/^enabled = /s/^enabled = .*/enabled = $want/" "$f"
+    done
+    if [[ "$want" == true ]]; then
+        _ok "已开启 FEC。客户端也要开启：路由器上执行 tsu，选 14"
+    else
+        _ok "已关闭 FEC，所有客户端的 UDP 都不再补包"
+    fi
+)
+
 _ts_tcp_ready() {  # 端口。监听比进程启动稍晚
     local i
     for i in 1 2 3 4 5 6; do
@@ -16653,6 +16689,7 @@ _ts_action() {
         router) _ts_router "${2:-router}" ;;
         limit) _ts_limit "${2:-}" ;;
         transport) _ts_transport "${2:-}" ;;
+        fec) _ts_fec "${2:-}" ;;
         remote) _ts_remote "${2:-status}" "${3:-}" ;;
         client-add) _ts_client_add "${2:-}" ;;
         client-del) _ts_client_remove "${2:-}" ;;
@@ -16702,10 +16739,11 @@ tsubasa_menu() {
         _item 18 "网关总限速（减轻 CPU 负载）"
         _item 19 "传输方式（运营商限制 UDP 时启用 TCP 伪装）"
         _item 20 "允许路由器远程查看版本和升级"
+        _item 21 "FEC 开关（补回 UDP 丢包）"
         _item 0 "返回"
         read -rp "  请选择: " choice || return 0
         case "$choice" in
-            1) action=check ;; 2) action=install ;; 3) action=client ;;
+            21) action=fec ;; 1) action=check ;; 2) action=install ;; 3) action=client ;;
             4) action=status ;; 5) action=start ;; 6) action=stop ;;
             7) action=restart ;; 8) action=logs ;; 9) action=remove ;;
             10) action=sub ;; 11) action=publish ;; 12) action=unpublish ;; 13) action=sub-off ;;
@@ -19576,10 +19614,10 @@ case "${1:-}" in
         case "${2:-menu}" in
             menu) tsubasa_menu ;;
             check|status|sub-off|migrate|clients) _ts_action "$2" ;;
-            upgrade|export|publish|unpublish|client|client-add|client-del|router|limit|transport) _ts_action "$2" "${3:-}" ;;
+            upgrade|export|publish|unpublish|client|client-add|client-del|router|limit|transport|fec) _ts_action "$2" "${3:-}" ;;
             sub) _ts_action sub "${3:-}" ;;
             remote) _ts_action remote "${3:-status}" "${4:-}" ;;
-            *) _err "用法: $0 --tsubasa [check|status|upgrade [版本]|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|limit [速度|off]|transport [auto|udp]|remote [on [名称]|off]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
+            *) _err "用法: $0 --tsubasa [check|status|upgrade [版本]|migrate|clients|client-add 名称|client-del 名称|client [名称]|router [名称]|limit [速度|off]|transport [auto|udp]|fec [on|off]|remote [on [名称]|off]|export [名称]|sub [本机端口]|sub-off|publish [名称]|unpublish [名称]]"; exit 1 ;;
         esac
         exit $? ;;
     --tslink)
@@ -19647,6 +19685,7 @@ case "${1:-}" in
   --tsubasa upgrade [版本]  原地升级 Tsubasa 与加固通道，默认最新版，失败自动回退。协议换代时先提示
   --tsubasa limit [速度]    网关发往所有客户端的总下载限速（Mbit/s，off 取消）
   --tsubasa transport [方式] auto 同时接受 UDP 和 TCP 伪装，udp 仅 UDP
+  --tsubasa fec [on|off]     开启或关闭网关的 FEC（补回 UDP 丢包）
   --tsubasa remote [on [名称]|off]  允许路由器经隧道查看版本，并让本机升级到最新版
   --tsubasa migrate         旧版单客户端网关迁移为多客户端（原客户端配置不变）
   --tsubasa clients         列出网关客户端
